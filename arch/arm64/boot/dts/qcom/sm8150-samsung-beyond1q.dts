@@ -747,6 +747,24 @@
 };
 
 /*
+ * Sprint 4.1: enable Adreno 640 GPU + GMU + ZAP shader.  GPUCC and the
+ * Adreno SMMU are enabled by default in sm8150.dtsi; display stays off
+ * (dispcc disabled above, mdss disabled in sm8150.dtsi) while the GPU
+ * driver is loaded with separate_gpu_kms=1 (GPU-only DRM device).
+ */
+&gmu {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8150/a640_zap.mbn";
+};
+
+/*
  * fix3z38 (Sprint 2.1): 原生 pcie0 + qmp gen3x1 PHY 上电，接 BCM4375 Wi-Fi (14e4:4475)。
  * 供电真值来自原厂 DT 的 pcie@1c00000 节点：
  *   vreg-0.9-supply -> pm8150 l5  = 0.88V（板级标签 vdd_usb_hs_core）

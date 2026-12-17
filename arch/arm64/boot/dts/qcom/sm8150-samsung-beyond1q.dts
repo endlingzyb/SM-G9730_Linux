@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Samsung Galaxy S10 (SM-G9730 / beyond1q), Linux 7.3.8 bring-up.
+ *
+ * Sprint 1.1: UART2 + simpledrm + USB2.  UFS and its RPMH regulator
+ * closure are added by the next atomic commit.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include "sm8150.dtsi"
+#include "pm8150.dtsi"
+#include "pm8150l.dtsi"
+
+/ {
+	model = "Samsung Galaxy S10 (SM-G9730 / beyond1q)";
+	compatible = "samsung,beyond1q", "qcom,sm8150";
+	chassis-type = "handset";
+
+	/* Marker used only by the 5.10 audit scripts, never by the kernel. */
+	bq,own-tree;
+
+	/* fix3z48 (Sprint 3.4): 音量上 + Bixby/Wink 键（PM8150L GPIO，active low） */
+	gpio_keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&key_vol_up_default &key_wink_default>;
+
+		key-vol-up {
+			label = "volume_up";
+			gpios = <&pm8150l_gpios 12 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+		key-wink {
+			label = "key_wink";
+			gpios = <&pm8150l_gpios 8 GPIO_ACTIVE_LOW>;
+			linux,code = <0x2bf>; /* KEY_WINK */
+			debounce-interval = <15>;
+			wakeup-source;
+			linux,can-disable;
+		};
+	};
+
+	/* fix3z44/45: MAX77705 电池真值，来自原厂 battery 节点:
+	 * chg_float_voltage=0x10fe(4350mV), battery_full_capacity=0xce4(3300mAh),
+	 * max_charging_current=0x92e(2350mA)。fix3z45 从 &i2c4 移到根节点，
+	 * 因为它是 simple-battery 引用节点而非 I2C 设备 (of_i2c 曾报 invalid reg)。 */
+	max77705_battery_info: battery-info {
+		compatible = "simple-battery";
+		voltage-max-design-microvolt = <4350000>;
+		charge-full-design-microamp-hours = <3300000>;
+		constant-charge-current-max-microamp = <2350000>;
+	};
+
+	/*
+	 * fix3z46 (Sprint 3.3): S2DOS05 touch PMIC on i2c-gpio (原厂 i2c@15:
+	 * gpio153 SDA / gpio154 SCL, 0x60). ldo2=1.8V -> S6SY761 vdd,
+	 * ldo3=3.0V -> avdd; both regulator-boot-on per stock DT.
+	 */
+	i2c_s2dos05: i2c-s2dos05 {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 153 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 154 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&s2dos05_i2c_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		s2dos05: pmic@60 {
+			compatible = "samsung,s2dos05";
+			reg = <0x60>;
+
+			regulators {
+				s2dos05_ldo1: ldo1 {
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-min-microvolt = <1500000>;
+					regulator-max-microvolt = <2000000>;
+					regulator-name = "ldo1";
+				};
+
+				s2dos05_ldo2: ldo2 {
+					regulator-active-discharge = <1>;
+					regulator-boot-on;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+					regulator-name = "ldo2";
+				};
+
+				s2dos05_ldo3: ldo3 {
+					regulator-active-discharge = <1>;
+					regulator-boot-on;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-min-microvolt = <3000000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-name = "ldo3";
+				};
+
+				s2dos05_ldo4: ldo4 {
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-min-microvolt = <2700000>;
+					regulator-max-microvolt = <3775000>;
+					regulator-name = "ldo4";
+				};
+
+				s2dos05_buck: buck {
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-min-microvolt = <850000>;
+					regulator-max-microvolt = <2100000>;
+					regulator-name = "buck";
+				};
+			};
+		};
+	};
+
+	aliases {
+		serial0 = &uart2;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:115200n8";
+
+		/*
+		 * The bootloader leaves the 1440x3040 splash at 0x9c400000 and
+		 * keeps scanning it out over DSI, so this buffer stays live:
+		 * whatever the kernel writes there is what the panel shows.
+		 * simpledrm owns it through memory-region, which must therefore
+		 * stay no-map -- see cont_splash_region below.
+		 */
+		framebuffer@9c400000 {
+			compatible = "simple-framebuffer";
+			memory-region = <&cont_splash_region>;
+			reg = <0x0 0x9c400000 0x0 0x2000000>;
+			width = <1440>;
+			height = <3040>;
+			stride = <5760>;
+			format = "x8r8g8b8";
+			status = "okay";
+		};
+	};
+
+	/*
+	 * Runtime memory as injected by Samsung LK into the stock FDT.
+	 * setup_machine_fdt() has already seen the same three ranges before
+	 * the tree swap; these values are repeated here so the live tree and
+	 * memblock do not disagree.
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x3bb00000>,
+		      <0x0 0xc0000000 0x0 0xc0000000>,
+		      <0x1 0x80000000 0x1 0x00000000>;
+	};
+
+	/*
+	 * Complete physical-address sorted reserved-memory map.  Every node
+	 * below is either native sm8150.dtsi, a Samsung security region from
+	 * the stock DTBO, or the splash buffer.  See
+	 * docs/7.3.8/reserved-memory-对账表.md for the per-node source.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		kaslr_offset_region: kaslr-offset@80001000 {
+			reg = <0x0 0x80001000 0x0 0x1000>;
+			no-map;
+		};
+
+		xbl_aop_gap: xbl-aop-gap@85e40000 {
+			reg = <0x0 0x85e40000 0x0 0xc0000>;
+			no-map;
+		};
+
+		tz_gap: tz-gap@89d00000 {
+			reg = <0x0 0x89d00000 0x0 0x1a00000>;
+			no-map;
+		};
+
+		cont_splash_region: cont-splash@9c400000 {
+			reg = <0x0 0x9c400000 0x0 0x2000000>;
+			/*
+			 * Must stay no-map.  simpledrm maps a memory-region
+			 * framebuffer with memremap(MEMREMAP_WC)
+			 * (drivers/gpu/drm/sysfb/simpledrm.c:766), and
+			 * kernel/iomem.c:105 point-blank refuses that for
+			 * System RAM: it warns once and returns NULL.  The
+			 * probe then carries on with a NULL screen_base, no
+			 * DRM device is registered, /proc/fb and
+			 * /sys/class/graphics stay empty, and nothing can ever
+			 * draw on the panel -- the field log on fix3v was
+			 * exactly "memremap attempted on ram 0x9c400000
+			 * size: 0x2000000" and no further simpledrm output.
+			 *
+			 * no-map also keeps the userland /dev/mem fast path
+			 * usable: CONFIG_STRICT_DEVMEM rejects RAM pages in
+			 * devmem_is_allowed(), which is why "mem 9c400000"
+			 * from the bring-up shell answered "mem map fail".
+			 *
+			 * Upstream does the same for a bootloader splash
+			 * buffer: sdm845-shift-axolotl.dts:65-68 pairs
+			 * memory-region with no-map.
+			 */
+			no-map;
+		};
+
+		cdsp_sec: cdsp-sec@a4c00000 {
+			reg = <0x0 0xa4c00000 0x0 0x3c00000>;
+			no-map;
+		};
+
+		tima: tima@b0000000 {
+			reg = <0x0 0xb0000000 0x0 0x200000>;
+			no-map;
+		};
+
+		rkp: rkp@b0200000 {
+			reg = <0x0 0xb0200000 0x0 0x200000>;
+			no-map;
+		};
+
+		modem_shared: modem-shared@b3900000 {
+			reg = <0x0 0xb3900000 0x0 0x6000000>;
+			no-map;
+		};
+
+		ss_plog: ss-plog@c1100000 {
+			reg = <0x0 0xc1100000 0x0 0x200000>;
+			no-map;
+		};
+
+		ramoops: ramoops@c1300000 {
+			compatible = "ramoops";
+			reg = <0x0 0xc1300000 0x0 0x100000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x40000>;
+			ftrace-size = <0x40000>;
+		};
+
+		sec_debug: sec-debug@c1400000 {
+			reg = <0x0 0xc1400000 0x0 0x800000>;
+			no-map;
+		};
+
+		sec_debug_autocomment: sec-debug-autocomment@c1c00000 {
+			reg = <0x0 0xc1c00000 0x0 0x1000>;
+			no-map;
+		};
+
+		qseecom_ta: qseecom-ta@ff000000 {
+			reg = <0x0 0xff000000 0x0 0x1000000>;
+			no-map;
+		};
+
+		removed_regions: removed-regions@100000000 {
+			reg = <0x1 0x0 0x0 0xad00000>;
+			no-map;
+		};
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+/*
+ * Sprint 1.2 (fix3z37): mainline TLMM/pinctrl-sm8150 built in (=y).
+ * TrustZone/XPU on this unit protects a subset of TLMM pins: reading their
+ * TLMM registers (e.g. intr_status) resets the whole SoC silently.
+ * fix3z36 swept all 176 pins one by one on hardware; the protected set is
+ * 0-3, 11-12, 23-26 and 175.  Mainline gpiolib calls get_direction() only
+ * for valid lines while registering the gpiochip, so listing them in
+ * gpio-reserved-ranges keeps msm_gpio_get_direction off those registers.
+ */
+&tlmm {
+	gpio-reserved-ranges = <0 4>, <11 2>, <23 4>, <175 1>;
+
+	/*
+	 * fix3z39: BCM4375 的 WL_REG_ON = TLMM GPIO65（原厂 bcmdhd_wlan 节点
+	 * wlan-en-gpio=<&tlmm 0x41 0>）。5.10 实测必须上电拉高，否则 PCIe 对端
+	 * 不上电。用 gpio-hog 让 gpiolib 在 tlmm probe（早期）就把它设成
+	 * output-high，不依赖 regulator/设备探测顺序。
+	 */
+	wlan-en-hog {
+		gpio-hog;
+		gpios = <65 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "wl_reg_on";
+	};
+
+	/* fix3z46 (Sprint 3.3): 原厂 attn_irq: gpio87 function=gpio,
+	 * input-enable, bias-disable；触屏中断脚，低有效。 */
+	tsp_irq_default: tsp-irq-default-state {
+		pins = "gpio87";
+		function = "gpio";
+		input-enable;
+		bias-disable;
+	};
+
+	/* fix3z46: 原厂 s2dos05_i2c_sda/scl: gpio153/154, 2mA, bias-disable */
+	s2dos05_i2c_default: s2dos05-i2c-default-state {
+		pins = "gpio153", "gpio154";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* fix3z50 (Sprint 3.5): 原厂 qupv3_se13 4-wire BT UART (gpio43-46) 真值 */
+	qup_uart13_cts_default: qup-uart13-cts-default-state {
+		pins = "gpio43";
+		function = "qup13";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_uart13_rtstx_default: qup-uart13-rtstx-default-state {
+		pins = "gpio44", "gpio45";
+		function = "qup13";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_uart13_rx_default: qup-uart13-rx-default-state {
+		pins = "gpio46";
+		function = "qup13";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* fix3z49: BCM4375 BT_REG_ON (gpio69) / BT_WAKE (gpio64) / HOST_WAKE (gpio54) */
+	bt_en_default: bt-en-default-state {
+		pins = "gpio69";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	bt_wake_default: bt-wake-default-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	bt_hostwake_default: bt-hostwake-default-state {
+		pins = "gpio54";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+/*
+ * fix3z49/3z50 (Sprint 3.5): a90000/ttyHS8 is Samsung AT-daemon UART (2-wire),
+ * not the BCM4375 Bluetooth UART.  Keep it disabled.
+ */
+&uart2 {
+	status = "disabled";
+};
+
+/*
+ * fix3z50: c8c000/ttyHS0 is stock qupv3_se13 4-wire HS UART to BCM4375:
+ * gpio43=CTS, gpio44=RTS, gpio45=TX, gpio46=RX.
+ */
+&uart13 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_uart13_cts_default &qup_uart13_rtstx_default &qup_uart13_rx_default>;
+	status = "okay";
+
+	bluetooth {
+		compatible = "brcm,bcm4375-bt";
+		/* fix3z62: EFS /bluetooth/bt_addr = 90:63:3B:5A:B7:18 (LE bytes) */
+		local-bd-address = [ 18 b7 5a 3b 63 90 ];
+		max-speed = <3000000>;
+		shutdown-gpios = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		host-wakeup-gpios = <&tlmm 54 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_en_default &bt_wake_default &bt_hostwake_default>;
+	};
+};
+
+/*
+ * USB2 only.  The QMP USB3/DP PHY is deliberately left disabled so the
+ * first bring-up does not touch the SS lane.  PHY supplies come from the
+ * RPMH regulators below, never from a fabricated fixed regulator.
+ */
+&usb_1 {
+	status = "okay";
+	/* HS-only、无 QMP SS PHY，按 qcom,dwc3.yaml 要求把 UTMI 选作 PIPE 时钟 */
+	qcom,select-utmi-as-pipe-clk;
+	/* fix3t: 事件环/TRB 走 apps_smmu 的 stream 0x140。不声明 iommus 时
+	 * dwc3 的 DMA 缓冲没有映射，直接触发 context fault
+	 * （fsr=0x402, iova=0x10ce85000, cbfrsynra=0x140），GEVNTCOUNT 恒 0，
+	 * 主机永远看不见设备。5.10 板级 DTS 里就是这一条。
+	 */
+	iommus = <&apps_smmu 0x140 0x0>;
+};
+
+&usb_1_hsphy {
+	status = "okay";
+
+	vdda-pll-supply = <&vdd_usb_hs_core>;
+	vdda33-supply = <&vdda_usb_hs_3p1>;
+	vdda18-supply = <&vdda_usb_hs_1p8>;
+};
+
+&usb_1_dwc3 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	snps,dis_u3_susphy_quirk;
+	/* fix3s: gadget 已绑上（func=g1/tty=1）但主机零设备。HS PHY 被
+	 * 挂起时无法检测 session，等于没有上拉，先把 U2 susphy 关掉。 */
+	snps,dis_u2_susphy_quirk;
+	linux,sysdev_is_parent;
+	/*
+	 * Carried over verbatim from the vendor DTB for a600000.dwc3.  Without
+	 * snps,disable-clk-gating the core stalls on DEPSTARTCFG, which surfaces
+	 * as "failed to enable ep0out" and leaves the UDC unusable.
+	 */
+	snps,disable-clk-gating;
+	snps,has-lpm-erratum;
+	snps,hird-threshold = /bits/ 8 <0x10>;
+	tx-fifo-resize;
+};
+
+/*
+ * UFS: controller + QMP PHY.  The optional reset GPIO is omitted because
+ * TLMM is intentionally disabled in 1.1; ufshcd performs a host reset and
+ * UIC link startup without it.
+ */
+&ufs_mem_hc {
+	status = "okay";
+
+	vcc-supply = <&vreg_l10a_2p5>;
+	vcc-max-microamp = <750000>;
+	vccq-supply = <&vreg_l9a_1p2>;
+	vccq-max-microamp = <700000>;
+	vccq2-supply = <&vreg_s4a_1p8>;
+	vccq2-max-microamp = <750000>;
+};
+
+&ufs_mem_phy {
+	status = "okay";
+
+	vdda-phy-supply = <&vdd_usb_hs_core>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
+};
+
+/* Keep the APSS watchdog node out of the driver's probe path; bq_quirks
+ * stops the hardware before device_initcall. */
+&{/soc@0/watchdog@17c10000} {
+	status = "disabled";
+};
+
+/*
+ * USB2 needs L2A/L5A/L12A; UFS adds S4, L9A, L10A, L3C and S8C.
+ * No root-level fake vreg_s4a_1p8: S4 is a real RPMH smps4.
+ */
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8150-rpmh-regulators";
+		qcom,pmic-id = "a";
+
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-s3-supply = <&vph_pwr>;
+		vdd-s4-supply = <&vph_pwr>;
+
+		vdd-s5-supply = <&vph_pwr>;
+		vdd-s6-supply = <&vph_pwr>;
+		vdd-s7-supply = <&vph_pwr>;
+		vdd-s8-supply = <&vph_pwr>;
+		vdd-s9-supply = <&vph_pwr>;
+		vdd-s10-supply = <&vph_pwr>;
+
+		vdd-l6-l9-supply = <&vreg_s8c_1p3>;
+		vdd-l2-l10-supply = <&vreg_bob>;
+		vdd-l3-l4-l5-l18-supply = <&vreg_s6a_0p9>;
+		vdd-l7-l12-l14-l15-supply = <&vreg_s5a_2p0>;
+
+		vreg_s4a_1p8: smps4 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+		vreg_s5a_2p0: smps5 {
+			regulator-min-microvolt = <1904000>;
+			regulator-max-microvolt = <2000000>;
+		};
+
+		vreg_s6a_0p9: smps6 {
+			regulator-min-microvolt = <920000>;
+			regulator-max-microvolt = <1128000>;
+		};
+
+		vdd_pdphy:
+		vdda_usb_hs_3p1:
+		vreg_l2a_3p1: ldo2 {
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vdd_usb_hs_core:
+		vreg_l5a_0p875: ldo5 {
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9a_1p2: ldo9 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l10a_2p5: ldo10 {
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vdd_qfprom:
+		vdd_qfprom_sp:
+		vdda_apc_cs_1p8:
+		vdda_gfx_cs_1p8:
+		vdda_usb_hs_1p8:
+		vdda_qrefs_vref_1p8:
+		vddpx_10_a:
+		vreg_l12a_1p8: ldo12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-s3-supply = <&vph_pwr>;
+		vdd-s4-supply = <&vph_pwr>;
+		vdd-s5-supply = <&vph_pwr>;
+		vdd-s6-supply = <&vph_pwr>;
+		vdd-s7-supply = <&vph_pwr>;
+		vdd-s8-supply = <&vph_pwr>;
+
+		vdd-l2-l3-supply = <&vreg_s8c_1p3>;
+		vdd-bob-supply = <&vph_pwr>;
+
+		vreg_bob: bob {
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <4000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+			regulator-allow-bypass;
+		};
+
+		vreg_s8c_1p3: smps8 {
+			regulator-min-microvolt = <1352000>;
+			regulator-max-microvolt = <1352000>;
+		};
+
+		vreg_l3c_1p2: ldo3 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+	};
+};
+
+/*
+ * fix3v: max77705 的 MUIC 挂在 QUPV3 wrap0 SE4（i2c@890000）。
+ * 5.10 是靠 initramfs 裸写 I2C 邮箱把 CONTROL1 切到 COM_USB，
+ * 前提是 /dev/i2c-4 真的存在。本阶段 TLMM pinctrl 和 GPI DMA 都没起，
+ * 引脚由 init 的 bq_mux_usb_i2c() 直接写 TLMM，所以这里把 pinctrl 和
+ * dmas 摘掉，让 geni-i2c 走 FIFO 模式。
+ */
+&qupv3_id_0 {
+	status = "okay";
+};
+
+/* fix3z46 (Sprint 3.3): QUPV3 wrap2 供触屏 I2C (i2c17 @ 0xc80000) 使用 */
+&qupv3_id_2 {
+	status = "okay";
+};
+
+/* fix3z47: i2c17 的 SE FIFO_IF_DISABLE=1，geni_i2c 只能走 GPI DMA。
+ * 恢复 sm8150.dtsi 的 dmas 并打开 gpi_dma2 (dma-controller@c00000)。 */
+&gpi_dma2 {
+	status = "okay";
+};
+
+&i2c17 {
+	status = "okay";
+
+	/*
+	 * fix3z46: 原厂 touchscreen@48 (sec,sec_ts) 的 S6SY761 真值：
+	 * reg 0x48, IRQ gpio87 (TFR 低有效), max_coords 0x1000 x 0x1000,
+	 * vdd = s2dos05-ldo2 (1.8V), avdd = s2dos05-ldo3 (3.0V).
+	 */
+	touchscreen@48 {
+		compatible = "samsung,s6sy761";
+		reg = <0x48>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <87 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tsp_irq_default>;
+		vdd-supply = <&s2dos05_ldo2>;
+		avdd-supply = <&s2dos05_ldo3>;
+		touchscreen-size-x = <4096>;
+		touchscreen-size-y = <4096>;
+	};
+};
+
+/*
+ * fix3z51 (Sprint 3.5): 原厂 PM8150 GPIO3 func1 = fm_sleep_clk_out（32.768kHz），
+ * 板级作为 BCM4375 蓝牙 LPO 时钟源；主线此前未配置该引脚导致 LPO 关闭。
+ */
+&pm8150_gpios {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pm8150_gpio3_sleep_clk>;
+
+	pm8150_gpio3_sleep_clk: pm8150-gpio3-sleep-clk-state {
+		pins = "gpio3";
+		function = "func1";
+		bias-disable;
+		input-disable;
+		output-low;
+		power-source = <0>;
+	};
+};
+
+&pm8150l_gpios {
+	chg_int_default: chg-int-default {
+		pins = "gpio11";
+		function = "normal";
+		input-enable;
+		bias-pull-up;
+		power-source = <1>;
+	};
+
+	/* fix3z48: 按键 GPIO 真值来自原厂 key_vol_up_default/key_wink_default */
+	key_vol_up_default: key-vol-up-default {
+		pins = "gpio12";
+		function = "normal";
+		input-enable;
+		bias-pull-up;
+		power-source = <0>;
+	};
+
+	key_wink_default: key-wink-default {
+		pins = "gpio8";
+		function = "normal";
+		input-enable;
+		bias-pull-up;
+		power-source = <1>;
+	};
+};
+
+/* fix3z48: PM8150 PON 电源键 (kpdpwr) 与音量下 (resin) */
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	status = "okay";
+	linux,code = <KEY_VOLUMEDOWN>;
+};
+
+&i2c4 {
+	status = "okay";
+	/* fix3z45: 不能让 userspace 的 bq_mux_usb_i2c() 到 ~4.8s 才配脚，
+	 * 否则 geni-i2c 在 ~0.4s 探测 charger/battery 子设备时 i2c 传输超时 -110。 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_i2c4_default>;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+
+	/* fix3z44: MAX77705 charger block (0x69), VBUS/CHGIN + charging control */
+	max77705_charger: charger@69 {
+		compatible = "maxim,max77705-charger";
+		reg = <0x69>;
+		interrupts-extended = <&pm8150l_gpios 11 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&chg_int_default>;
+		monitored-battery = <&max77705_battery_info>;
+	};
+
+	/* fix3z44: MAX77705 fuel gauge (0x36), max17042/47 compatible */
+	max77705_battery: battery@36 {
+		compatible = "maxim,max77705-battery";
+		reg = <0x36>;
+		shunt-resistor-micro-ohms = <2000>;
+		maxim,cold-temp = <0>;
+		maxim,over-heat-temp = <500>;
+		/* fix3z45: 让 power_supply 把 charger 识别为供电方，
+		 * max17042_get_status() 才不会再返回 Unknown */
+		power-supplies = <&max77705_charger>;
+	};
+
+
+};
+
+/*
+ * fix3z25: 禁掉 dispcc 驱动探测。它在 initcall 525 探针，时间正好落在屏停刷窗口
+ * （ledtrig-cpu 之后 ~60ms）内；其 gdsc_init() 会写 DISP_CC 的 GDSC 寄存器。
+ * 这一步只是 A/B 实验：屏若因它而停，下轮再谈怎么和它共存。
+ */
+&dispcc {
+	status = "disabled";
+};
+
+/*
+ * fix3z38 (Sprint 2.1): 原生 pcie0 + qmp gen3x1 PHY 上电，接 BCM4375 Wi-Fi (14e4:4475)。
+ * 供电真值来自原厂 DT 的 pcie@1c00000 节点：
+ *   vreg-0.9-supply -> pm8150 l5  = 0.88V（板级标签 vdd_usb_hs_core）
+ *   vreg-1.8-supply -> pm8150l l3 = 1.2V（板级标签 vreg_l3c_1p2）
+ * 原厂 qcom,target-link-speed = 1（Gen1），主线对应 max-link-speed = <1>。
+ * iommu-map / perst gpio35 / wake gpio37 / pinctrl 全部沿用 sm8150.dtsi 原值。
+ */
+&pcie0 {
+	max-link-speed = <1>;
+	/* fix3z39 perst: PERST# 低有效；sm8150.dtsi 里写的 GPIO_ACTIVE_HIGH 是
+	 * 反的（上游其它同代 SoC 全是 ACTIVE_LOW，5.10 实测物理低=复位）。
+	 * 不改的话 pcie-qcom 的 assert/deassert 反相，设备被按在复位里。 */
+	perst-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vdd_usb_hs_core>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
+	status = "okay";
+};

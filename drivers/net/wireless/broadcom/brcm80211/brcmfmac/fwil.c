@@ -22,7 +22,7 @@
 
 #define MAX_HEX_DUMP_LEN	64
 
-#ifdef DEBUG
+/* fix3z41: 固件错误名表始终编译，用于失败路径打印真实 BCME 码 */
 static const char * const brcmf_fil_errstr[] = {
 	"BCME_OK",
 	"BCME_ERROR",
@@ -86,12 +86,6 @@ static const char *brcmf_fil_get_errstr(u32 err)
 
 	return brcmf_fil_errstr[err];
 }
-#else
-static const char *brcmf_fil_get_errstr(u32 err)
-{
-	return "";
-}
-#endif /* DEBUG */
 
 static s32
 brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set)
@@ -118,6 +112,8 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set)
 	} else if (fwerr < 0) {
 		brcmf_dbg(FIL, "Firmware error: %s (%d)\n",
 			  brcmf_fil_get_errstr((u32)(-fwerr)), fwerr);
+		bphy_err(drvr, "cmd %u fw error %s (%d)\n", cmd,
+			 brcmf_fil_get_errstr((u32)(-fwerr)), fwerr);
 		err = -EBADE;
 	}
 	if (ifp->fwil_fwerr)

@@ -1081,6 +1081,15 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	    hw_mode != DWC3_GHWPARAMS0_MODE_GADGET && DWC3_VER_IS(DWC31, 200A))
 		reg |= DWC3_GCTL_DSBLCLKGTNG;
 
+	/*
+	 * The vendor DTB carries "snps,disable-clk-gating"; mainline does not
+	 * parse that property, so we translate it into GCTL.DSBLCLKGTNG here.
+	 * This only implements the vendor requirement; it is not proven to
+	 * be the root cause of the ep0 command timeout.
+	 */
+	if (dwc->disable_clk_gating_quirk)
+		reg |= DWC3_GCTL_DSBLCLKGTNG;
+
 	/* check if current dwc3 is on simulation board */
 	if (dwc->hwparams.hwparams6 & DWC3_GHWPARAMS6_EN_FPGA) {
 		dev_info(dwc->dev, "Running with FPGA optimizations\n");
@@ -1110,7 +1119,7 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	dwc3_writel(dwc, DWC3_GCTL, reg);
 }
 
-static int dwc3_core_get_phy(struct dwc3 *dwc);
+static int dwc3_core_get_phy(struct dwc3 *dwc);static int dwc3_core_get_phy(struct dwc3 *dwc);
 static int dwc3_core_ulpi_init(struct dwc3 *dwc);
 
 /* set global incr burst type configuration registers */
@@ -1811,6 +1820,9 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 	if (dwc->do_fifo_resize)
 		device_property_read_u8(dev, "tx-fifo-max-num",
 					&tx_fifo_resize_max_num);
+
+	dwc->disable_clk_gating_quirk = device_property_read_bool(dev,
+				"snps,disable-clk-gating");
 
 	dwc->disable_scramble_quirk = device_property_read_bool(dev,
 				"snps,disable_scramble_quirk");

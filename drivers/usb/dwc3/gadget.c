@@ -27,6 +27,12 @@
 #include "gadget.h"
 #include "io.h"
 
+/*
+ * bq_gadget_ok is set once the gadget pullup has taken; consumed by the
+ * beyond1q 30s gadget guard in arch/arm64/kernel/bq_quirks.c.
+ */
+extern bool bq_gadget_ok;
+
 #define DWC3_ALIGN_FRAME(d, n)	(((d)->frame_number + ((d)->interval * (n))) \
 					& ~((d)->interval - 1))
 
@@ -314,7 +320,7 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 {
 	const struct usb_endpoint_descriptor *desc = dep->endpoint.desc;
 	struct dwc3		*dwc = dep->dwc;
-	u32			timeout = 5000;
+	u32			timeout = 2000;
 	u32			saved_config = 0;
 	u32			reg;
 
@@ -425,6 +431,12 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 
 			break;
 		}
+
+		/*
+		 * Sleep 1ms per iteration so the core has time to retire the
+		 * command; 2000 iterations give a ~2s budget.
+		 */
+		mdelay(1);
 	} while (--timeout);
 
 	if (timeout == 0) {
@@ -2747,6 +2759,9 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 	if (!timeout)
 		return -ETIMEDOUT;
 
+	if (is_on)
+		bq_gadget_ok = true;
+
 	return 0;
 }
 
@@ -3028,6 +3043,20 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
 
 	/* Start with SuperSpeed Default */
 	dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(512);
+
+	/*
+	 * Structural ordering correction for this HS-only board.  Mainline
+	 * writes DCFG.DEVSPD inside dwc3_gadget_run_stop(), which runs after
+	 * endpoint configuration, while the ep0 DEPCFG (SETEPCONFIG) is issued
+	 * from __dwc3_gadget_start() before run_stop.  Observed in fix3p:
+	 * with DCFG.DEVSPD=5 (SSP) the ep0 SETCONFIG stalled until timeout;
+	 * after forcing HS it still timed out, so this change only fixes the
+	 * ordering and is not claimed to be the root-cause fix.  Finalize the
+	 * speed and ep0 max packet size before configuring endpoints.
+	 */
+	__dwc3_gadget_set_speed(dwc);
+	if (dwc->maximum_speed <= USB_SPEED_HIGH)
+		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(64);
 
 	ret = dwc3_gadget_start_config(dwc, 0);
 	if (ret) {

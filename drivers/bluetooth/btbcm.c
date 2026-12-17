@@ -147,16 +147,20 @@ EXPORT_SYMBOL_GPL(btbcm_check_bdaddr);
 
 int btbcm_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 {
-	struct sk_buff *skb;
-	int err;
+	int status;
 
-	skb = __hci_cmd_sync(hdev, 0xfc01, 6, bdaddr, HCI_INIT_TIMEOUT);
-	if (IS_ERR(skb)) {
-		err = PTR_ERR(skb);
-		bt_dev_err(hdev, "BCM: Change address command failed (%d)", err);
-		return err;
+	status = __hci_cmd_sync_status(hdev, 0xfc01, 6, bdaddr,
+				       HCI_INIT_TIMEOUT);
+	if (status < 0) {
+		bt_dev_err(hdev, "BCM: Change address command failed (%d)",
+			   status);
+		return status;
 	}
-	kfree_skb(skb);
+	if (status) {
+		bt_dev_err(hdev, "BCM: Change address rejected (0x%02x)",
+			   status);
+		return -EIO;
+	}
 
 	return 0;
 }

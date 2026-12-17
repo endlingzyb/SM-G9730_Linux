@@ -63,6 +63,7 @@ struct bcm_device_data {
 	bool	no_uart_clock_set;
 	u32	max_autobaud_speed;
 	u32	max_speed;
+	bool	force_le_1m_phy;
 };
 
 /**
@@ -108,6 +109,7 @@ struct bcm_device_data {
  * @pcm_int_params: keep the initial PCM configuration
  * @use_autobaud_mode: start Bluetooth device in autobaud mode
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
+ * @force_le_1m_phy: restrict LE default PHY to 1M (BCM4375 baseline 0171)
  */
 struct bcm_device {
 	/* Must be the first member, hci_serdev.c expects this. */
@@ -149,6 +151,7 @@ struct bcm_device {
 	bool			use_autobaud_mode;
 	u8			pcm_int_params[5];
 	u32			max_autobaud_speed;
+	bool			force_le_1m_phy;
 };
 
 /* generic bcm uart resources */
@@ -591,6 +594,9 @@ static int bcm_setup(struct hci_uart *hu)
 	hu->hdev->set_diag = bcm_set_diag;
 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
 
+	if (bcm->dev && bcm->dev->force_le_1m_phy)
+		hci_set_quirk(hu->hdev, HCI_QUIRK_LE_DEFAULT_PHY_1M_ONLY);
+
 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
 	if (err)
 		return err;
@@ -643,8 +649,8 @@ static int bcm_setup(struct hci_uart *hu)
 	 * Allow the bootloader to set a valid address through the
 	 * device tree.
 	 */
-	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
-		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+	/* Vendor 5.10 hci_bcm always uses the DT local-bd-address (EFS MAC). */
+	hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
 
 	if (!bcm_request_irq(bcm))
 		err = bcm_setup_sleep(hu);
@@ -1544,12 +1550,15 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 	if (err)
 		dev_err(&serdev->dev, "Failed to power down\n");
 
+	msleep(200);
+
 	data = device_get_match_data(bcmdev->dev);
 	if (data) {
 		bcmdev->max_autobaud_speed = data->max_autobaud_speed;
 		bcmdev->no_early_set_baudrate = data->no_early_set_baudrate;
 		bcmdev->drive_rts_on_open = data->drive_rts_on_open;
 		bcmdev->no_uart_clock_set = data->no_uart_clock_set;
+		bcmdev->force_le_1m_phy = data->force_le_1m_phy;
 		if (data->max_speed && bcmdev->oper_speed > data->max_speed)
 			bcmdev->oper_speed = data->max_speed;
 	}
@@ -1567,6 +1576,11 @@ static void bcm_serdev_remove(struct serdev_device *serdev)
 #ifdef CONFIG_OF
 static struct bcm_device_data bcm4354_device_data = {
 	.no_early_set_baudrate = true,
+};
+
+static struct bcm_device_data bcm4375_device_data = {
+	.no_early_set_baudrate = true,
+	.force_le_1m_phy = true,
 };
 
 static struct bcm_device_data bcm43438_device_data = {
@@ -1592,6 +1606,8 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	{ .compatible = "brcm,bcm43438-bt", .data = &bcm43438_device_data },
 	{ .compatible = "brcm,bcm4349-bt", .data = &bcm43438_device_data },
 	{ .compatible = "brcm,bcm43540-bt", .data = &bcm4354_device_data },
+	/* fix3z49/3z62: BCM4375 uses late baudrate flow + 1M-only LE default PHY */
+	{ .compatible = "brcm,bcm4375-bt", .data = &bcm4375_device_data },
 	{ .compatible = "brcm,bcm4335a0" },
 	{ .compatible = "cypress,cyw4373a0-bt", .data = &cyw4373a0_device_data },
 	{ .compatible = "infineon,cyw55572-bt", .data = &cyw55572_device_data },

@@ -5463,6 +5463,11 @@ static int hci_le_set_default_phy_sync(struct hci_dev *hdev)
 		cp.rx_phys |= HCI_LE_SET_PHY_CODED;
 	}
 
+	if (hci_test_quirk(hdev, HCI_QUIRK_LE_DEFAULT_PHY_1M_ONLY)) {
+		cp.tx_phys = HCI_LE_SET_PHY_1M;
+		cp.rx_phys = HCI_LE_SET_PHY_1M;
+	}
+
 	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_DEFAULT_PHY,
 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
 }

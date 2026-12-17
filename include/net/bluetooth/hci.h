@@ -341,6 +341,13 @@ enum {
 	HCI_QUIRK_BROKEN_LE_CODED,
 
 	/*
+	 * BCM4375 baseline 0171 firmware does not answer HCI_OP_LE_SET_DEFAULT_PHY
+	 * when the request advertises 2M/Coded PHY bits (00 07 07 -> timeout).
+	 * Restrict the default PHY request to LE 1M (00 01 01).
+	 */
+	HCI_QUIRK_LE_DEFAULT_PHY_1M_ONLY,
+
+	/*
 	 * When this quirk is set, the HCI_OP_READ_ENC_KEY_SIZE command is
 	 * skipped during an HCI_EV_ENCRYPT_CHANGE event. This is required
 	 * for Actions Semiconductor ATS2851 based controllers, which erroneously

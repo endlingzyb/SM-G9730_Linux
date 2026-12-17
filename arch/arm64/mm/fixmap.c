@@ -173,3 +173,17 @@ void *__init fixmap_remap_fdt(phys_addr_t dt_phys, int *size, pgprot_t prot)
 
 	return dt_virt;
 }
+
+/*
+ * The first setup_machine_fdt() leaves FIX_FDT mapped read-only.  Re-using it
+ * for the built-in beyond1q DTB would change the output address of an existing
+ * PTE, which __create_pgd_mapping_locked() rejects.  Clear the whole reserved
+ * FDT window first so the second setup_machine_fdt() starts from an empty slot.
+ */
+void __init fixmap_unmap_fdt(void)
+{
+	enum fixed_addresses idx;
+
+	for (idx = FIX_FDT_END + 1; idx <= FIX_FDT; idx++)
+		__set_fixmap(idx, 0, __pgprot(0));
+}

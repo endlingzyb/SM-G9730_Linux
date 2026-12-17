@@ -3,7 +3,9 @@
 #ifndef __ARM64_ASM_SETUP_H
 #define __ARM64_ASM_SETUP_H
 
+#include <linux/cache.h>
 #include <linux/string.h>
+#include <linux/types.h>
 
 #include <uapi/asm/setup.h>
 
@@ -12,6 +14,9 @@
  */
 extern phys_addr_t __fdt_pointer __initdata;
 extern u64 __cacheline_aligned boot_args[4];
+
+void __init setup_machine_fdt(phys_addr_t dt_phys);
+void __init bq_dtb_swap_live_tree(void);
 
 static inline bool arch_parse_debug_rodata(char *arg)
 {

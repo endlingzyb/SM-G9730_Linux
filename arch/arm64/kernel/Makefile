@@ -39,6 +39,9 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 			   syscall.o proton-pack.o idle.o patching.o pi/	\
 			   rsi.o jump_label.o
 
+obj-$(CONFIG_ARM64_BQ_DTB_SWAP)	+= bq_dtb.o bq_dtb_blob.o
+obj-$(CONFIG_ARM64_BQ_QUIRKS)	+= bq_quirks.o
+
 obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
 					   sys_compat.o
 obj-$(CONFIG_COMPAT)			+= sigreturn32.o
@@ -80,6 +83,9 @@ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
 $(obj)/vdso-wrap.o: $(obj)/vdso/vdso.so
 $(obj)/vdso32-wrap.o: $(obj)/vdso32/vdso.so
 
+# Force dependency (bq_dtb_blob.S includes the board DTB through incbin)
+$(obj)/bq_dtb_blob.o: $(srctree)/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dtb
+
 obj-y					+= probes/
 obj-y					+= head.o
 always-$(KBUILD_BUILTIN)		+= vmlinux.lds
@@ -90,3 +96,4 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+obj-$(CONFIG_ARM64_BQ_DTB_SWAP) += bq_fbcon.o

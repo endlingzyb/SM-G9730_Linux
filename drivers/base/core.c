@@ -1856,7 +1856,9 @@ static int fw_devlink_dev_sync_state(struct device *dev, void *data)
 		return 0;
 
 	if (fw_devlink_sync_state == FW_DEVLINK_SYNC_STATE_STRICT) {
-		dev_info(sup, "sync_state() pending due to %s\n",
+		/* BQ (bring-up): dev_info here floods printk on this platform
+	 * (gcc/rpmhpd never finish sync_state) and wedges the console. */
+		dev_dbg(sup, "sync_state() pending due to %s\n",
 			 dev_name(link->consumer));
 		return 0;
 	}

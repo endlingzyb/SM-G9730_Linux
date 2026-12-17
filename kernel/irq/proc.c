@@ -15,6 +15,8 @@
 #include <linux/mutex.h>
 #include <linux/string.h>
 
+#include <asm/memory.h>
+
 #include "internals.h"
 
 /*
@@ -536,6 +538,15 @@ void irq_proc_emit_counts(struct seq_file *p, unsigned int __percpu *cnts)
 	irq_proc_emit_zero_counts(p, zeros);
 }
 
+/*
+ * Bring-up: a corrupted irq descriptor can leave a dangling name pointer,
+ * and dereferencing it through %s takes the whole box down mid-boot.
+ */
+static const char *irq_safe_name(const char *name)
+{
+	return (name && virt_addr_valid(name)) ? name : "-";
+}
+
 static int irq_seq_show(struct seq_file *p, void *v)
 {
 	struct irq_proc_constraints *constr = p->private;
@@ -576,7 +587,8 @@ static int irq_seq_show(struct seq_file *p, void *v)
 		if (desc->irq_data.chip->irq_print_chip)
 			desc->irq_data.chip->irq_print_chip(&desc->irq_data, p);
 		else if (desc->irq_data.chip->name)
-			seq_printf(p, "%-*s", constr->chip_width, desc->irq_data.chip->name);
+			seq_printf(p, "%-*s", constr->chip_width,
+				   irq_safe_name(desc->irq_data.chip->name));
 		else
 			seq_printf(p, "%-*s", constr->chip_width, "-");
 	} else {
@@ -593,13 +605,13 @@ static int irq_seq_show(struct seq_file *p, void *v)
 		seq_printf(p, " %-8s", irqd_is_level_type(&desc->irq_data) ? "Level" : "Edge");
 
 	if (desc->name)
-		seq_printf(p, "-%-8s", desc->name);
+		seq_printf(p, "-%-8s", irq_safe_name(desc->name));
 
 	action = desc->action;
 	if (action) {
-		seq_printf(p, "  %s", action->name);
+		seq_printf(p, "  %s", irq_safe_name(action->name));
 		while ((action = action->next) != NULL)
-			seq_printf(p, ", %s", action->name);
+			seq_printf(p, ", %s", irq_safe_name(action->name));
 	}
 
 	seq_putc(p, '\n');

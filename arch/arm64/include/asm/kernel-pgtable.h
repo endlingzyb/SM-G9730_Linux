@@ -55,8 +55,16 @@
 	+ EARLY_LEVEL(3, (lvls), (vstart), (vend), add) /* each entry needs a next level page table */	\
 	+ EARLY_LEVEL(2, (lvls), (vstart), (vend), add)	/* each entry needs a next level page table */	\
 	+ EARLY_LEVEL(1, (lvls), (vstart), (vend), add))/* each entry needs a next level page table */
+/*
+ * With SWAPPER_SKIP_LEVEL=1, EARLY_LEVEL(3) returns 0 and the early tables
+ * assume .text is fully mapped with 2 MiB sections. On this platform the
+ * later segments (rodata/inittext/initdata/data) are not all 2 MiB aligned,
+ * so they fall back to 4 KiB pages and each consumes L3 pages. Reserve a
+ * generous fixed amount for those page-granular mappings (INIT_DIR_SIZE is
+ * also used from the linker script, where _stext/_text are not yet defined).
+ */
 #define INIT_DIR_SIZE (PAGE_SIZE * (EARLY_PAGES(SWAPPER_PGTABLE_LEVELS, KIMAGE_VADDR, _end, EXTRA_PAGE) \
-				    + EARLY_SEGMENT_EXTRA_PAGES))
+				    + EARLY_SEGMENT_EXTRA_PAGES + 32))
 
 #define INIT_IDMAP_DIR_PAGES	(EARLY_PAGES(INIT_IDMAP_PGTABLE_LEVELS, KIMAGE_VADDR, kimage_limit, 1))
 #define INIT_IDMAP_DIR_SIZE	((INIT_IDMAP_DIR_PAGES + EARLY_IDMAP_EXTRA_PAGES) * PAGE_SIZE)

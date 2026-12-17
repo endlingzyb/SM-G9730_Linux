@@ -332,6 +332,19 @@ config ARCH_QCOM
 	help
 	  This enables support for the ARMv8 based Qualcomm chipsets.
 
+config ARM64_BQ_DTB_SWAP
+	bool "Samsung beyond1q built-in DTB swap"
+	depends on ARCH_QCOM
+	help
+	  Replace the bootloader-provided FDT with the built-in beyond1q DTB
+	  after parse_early_param() and before memblock/reserved-memory setup.
+
+config ARM64_BQ_QUIRKS
+	bool "Samsung beyond1q early quirks"
+	depends on ARCH_QCOM
+	help
+	  Stop the APSS watchdog before the watchdog driver probes.
+
 config ARCH_REALTEK
 	bool "Realtek Platforms"
 	select RESET_CONTROLLER

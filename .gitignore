@@ -193,3 +193,7 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# beyond1q build outputs
+/out/
+/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dtb

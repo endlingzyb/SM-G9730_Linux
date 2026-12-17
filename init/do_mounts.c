@@ -469,10 +469,18 @@ void __init prepare_namespace(void)
 	 * For example, it is not atypical to wait 5 seconds here
 	 * for the touchpad of a laptop to initialize.
 	 */
-	wait_for_device_probe();
+	/* BQ (bring-up): wait_for_device_probe() blocks forever on this platform
+	 * (deferred probe of ab00000.clock-controller / qcom-cpufreq-hw never
+	 * settles with UFS SCSI disabled), so go straight to mount_root(). */
+	/* wait_for_device_probe(); */
 
 	md_run_setup();
 
+	/* BQ (bring-up): the cmdline root=PARTUUID=... names a UFS disk that
+	 * ufshcd never adds in this bring-up image, so opening it in
+	 * mount_block_root()/blkdev_get_by_dev() hangs forever.  Clear the
+	 * name so ROOT_DEV stays 0 and mount_root() fails fast with a panic. */
+	saved_root_name[0] = 0;
 	if (saved_root_name[0])
 		ROOT_DEV = parse_root_device(saved_root_name);
 

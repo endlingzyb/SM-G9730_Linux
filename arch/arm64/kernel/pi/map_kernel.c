@@ -242,10 +242,20 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
 {
 	static char const chosen_str[] __initconst = "/chosen";
 	u64 va_base, pa_base = (u64)&_text;
-	u64 kaslr_offset = pa_base % MIN_KIMG_ALIGN;
 	int root_level = 4 - CONFIG_PGTABLE_LEVELS;
 	int va_bits = VA_BITS;
 	int chosen;
+	/*
+	 * Beyond1q: only derive a KASLR displacement when KASLR is enabled.
+	 * With CONFIG_RANDOMIZE_BASE=n the kernel must run at its link address,
+	 * but Samsung's LK loads the Image at a non-2MiB-aligned address
+	 * (boot header kernel_addr = 0x8000), so pa_base % MIN_KIMG_ALIGN is
+	 * 0x8000, not 0. Feeding that into va_base shifted the whole kernel
+	 * mapping by 32 KiB, so 'br __primary_switched' landed in an unmapped
+	 * page and the CPU faulted silently.
+	 */
+	u64 kaslr_offset = IS_ENABLED(CONFIG_RANDOMIZE_BASE) ?
+			   (pa_base % MIN_KIMG_ALIGN) : 0;
 	void *fdt_mapped = map_fdt(fdt);
 
 	/* Clear BSS and the initial page tables */

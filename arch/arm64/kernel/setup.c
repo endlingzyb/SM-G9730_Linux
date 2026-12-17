@@ -167,7 +167,7 @@ static void __init smp_build_mpidr_hash(void)
 		pr_warn("Large number of MPIDR hash buckets detected\n");
 }
 
-static void __init setup_machine_fdt(phys_addr_t dt_phys)
+void __init setup_machine_fdt(phys_addr_t dt_phys)
 {
 	int size = 0;
 	void *dt_virt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL);
@@ -297,6 +297,10 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	 */
 	jump_label_init();
 	parse_early_param();
+
+	/* beyond1q: install the built-in DTB before memblock/reserved-memory. */
+	if (IS_ENABLED(CONFIG_ARM64_BQ_DTB_SWAP))
+		bq_dtb_swap_live_tree();
 
 	dynamic_scs_init();
 

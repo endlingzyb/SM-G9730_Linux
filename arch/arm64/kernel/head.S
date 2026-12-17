@@ -83,6 +83,13 @@
 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
 	 */
 SYM_CODE_START(primary_entry)
+	/* BQ-WDT: stop the APSS watchdog while the MMU is still off, so a later
+	 * crash in early C code cannot be turned into a silent watchdog reset
+	 * loop (the early_initcall quirk only runs much later). */
+	movz	x9, #0x17c1, lsl #16
+	movk	x9, #0x0008
+	str	wzr, [x9]
+
 	bl	record_mmu_state
 	bl	preserve_boot_args
 

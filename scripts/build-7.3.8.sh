@@ -209,12 +209,65 @@ for m in \
 	cp "$m" "$BQ_OUT/ko/"
 done
 
+echo "==> GPU/DRM modules (vermagic must match Image)"
+cp -f "$ROOT/vmlinux.symvers" "$ROOT/Module.symvers"
+BQ_EXTRA_SYMVERS="$BQ_OUT/extra-module.symvers"
+: > "$BQ_EXTRA_SYMVERS"
+build_module_ko() {
+	local target="$1"
+	local base="${target%.ko}"
+	rm -f "$target" "$base.mod" "$base.mod.c" "$base.mod.o"
+	make -j"$JOBS" "$target"
+	grep -v $'\tvmlinux\t' "$ROOT/Module.symvers" >> "$BQ_EXTRA_SYMVERS" || true
+	sort -u "$BQ_EXTRA_SYMVERS" -o "$BQ_EXTRA_SYMVERS"
+}
+for m in \
+	drivers/video/backlight/backlight.ko \
+	drivers/soc/qcom/mdt_loader.ko \
+	drivers/soc/qcom/ubwc_config.ko \
+	drivers/soc/qcom/llcc-qcom.ko \
+	drivers/soc/qcom/ocmem.ko; do
+	build_module_ko "$m"
+done
+cat "$ROOT/vmlinux.symvers" "$BQ_EXTRA_SYMVERS" | sort -u > "$ROOT/Module.symvers"
+rm -f "$ROOT/drivers/gpu/drm/Module.symvers"
+make -j"$JOBS" M=drivers/gpu/drm KBUILD_EXTRA_SYMBOLS="$BQ_EXTRA_SYMVERS" modules
+for m in \
+	drivers/video/backlight/backlight.ko \
+	drivers/soc/qcom/mdt_loader.ko \
+	drivers/soc/qcom/ubwc_config.ko \
+	drivers/soc/qcom/llcc-qcom.ko \
+	drivers/soc/qcom/ocmem.ko \
+	drivers/gpu/drm/drm_panel_orientation_quirks.ko \
+	drivers/gpu/drm/drm.ko \
+	drivers/gpu/drm/drm_exec.ko \
+	drivers/gpu/drm/drm_gpuvm.ko \
+	drivers/gpu/drm/scheduler/gpu-sched.ko \
+	drivers/gpu/drm/msm/msm.ko; do
+	[ -s "$m" ] || { echo "missing module: $m" >&2; exit 1; }
+	vm=$(modinfo -F vermagic "$m")
+	case "$vm" in
+		"$KREL "*) ;;
+		*) echo "module vermagic mismatch: $m: $vm (expected $KREL ...)" >&2; exit 1 ;;
+	esac
+	cp "$m" "$BQ_OUT/ko/"
+done
+
 IMG="$ROOT/arch/arm64/boot/Image"
 test -s "$IMG"
 test -s "$DTB"
 IMG_SIZE=$(stat -c%s "$IMG")
 DTB_SIZE=$(stat -c%s "$DTB")
-echo "Image: $IMG_SIZE bytes; DTB: $DTB_SIZE bytes"
+# The retail LK checks the arm64 Image header image_size field (not the
+# on-disk file length, which can be smaller than the loaded image span).
+IMG_HDR_SIZE=$(python3 - "$IMG" <<'PY'
+import struct, sys
+with open(sys.argv[1], 'rb') as f:
+    hdr = f.read(32)
+print(struct.unpack_from('<Q', hdr, 16)[0])
+PY
+)
+echo "Image: $IMG_SIZE bytes (header image_size=$IMG_HDR_SIZE/0x$(printf "%x" "$IMG_HDR_SIZE")); DTB: $DTB_SIZE bytes"
 if [ "$IMG_SIZE" -ge $((63 * 1024 * 1024)) ]; then
 	echo "Image exceeds the 63 MiB boot.img safety margin" >&2
 	exit 1
@@ -224,8 +277,8 @@ fi
 # above 0x2800000 (40 MiB): a 43.5 MiB blob never runs, while a 39.4 MiB blob
 # does.  Keep the zip payload far below that hard ceiling.
 BQ_LK_IMAGE_LIMIT=$((0x2800000))
-if [ "$IMG_SIZE" -gt "$BQ_LK_IMAGE_LIMIT" ]; then
-	echo "Image $IMG_SIZE exceeds bootloader limit $BQ_LK_IMAGE_LIMIT (0x2800000)" >&2
+if [ "$IMG_SIZE" -gt "$BQ_LK_IMAGE_LIMIT" ] || [ "$IMG_HDR_SIZE" -gt "$BQ_LK_IMAGE_LIMIT" ]; then
+	echo "Image file=$IMG_SIZE header=$IMG_HDR_SIZE exceeds bootloader limit $BQ_LK_IMAGE_LIMIT (0x2800000)" >&2
 	echo "shrink the image (compressed initramfs / fewer built-ins) before flashing" >&2
 	exit 1
 fi
@@ -245,7 +298,7 @@ if [ -f "$BQ_BOOT_TEMPLATE" ]; then
 	# are the real consoles.
 	# Sprint 4.0: panic=30 so any PID1 exit/systemd panic reboots back into
 	# initramfs (which now keeps a real boot-fail brake) instead of hanging.
-	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30"
+	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30 msm.separate_gpu_kms=1"
 	BQ_KERNEL_BLOB="$BQ_OUT/kernel-blob.bin"
 	echo "==> stock/wrap_samsung.py: UNCOMPRESSED_IMG(16) | le32(Image) | Image | stock DTB(997225)"
 	python3 "$BQ_WRAP" "$IMG" "$BQ_STOCK_DTB" "$BQ_KERNEL_BLOB"

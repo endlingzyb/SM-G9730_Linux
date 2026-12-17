@@ -1595,7 +1595,12 @@ static int max17042_platform_probe(struct platform_device *pdev)
 	device_set_of_node_from_dev(dev, dev->parent);
 
 	id = platform_get_device_id(pdev);
-	irq = platform_get_irq(pdev, 0);
+	/* fix3z45: platform_get_irq() 在无中断节点时报错并返回 -ENXIO，而
+	 * max17042_probe() 只判断 if (irq)，会把负数当合法 IRQ 传给
+	 * request_irq()。这里按可选中断处理，缺失统一归一化为 0。 */
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq < 0)
+		irq = 0;
 
 	return max17042_probe(i2c, dev, irq, id->driver_data);
 }

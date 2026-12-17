@@ -12,11 +12,16 @@ JOBS=${JOBS:-8}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 export ARCH=arm64
 export CROSS_COMPILE
+# We build past the v7.3.8 tag without CONFIG_LOCALVERSION_AUTO.  Kbuild's
+# setlocalversion appends '+' whenever the make variable LOCALVERSION is unset
+# and HEAD is not itself a tag; pin it empty so CONFIG_LOCALVERSION alone
+# determines the release string (7.3.8-beyond1q-7.3.8).
+export LOCALVERSION=
 
 BQ_PROJECT_ROOT=${BQ_PROJECT_ROOT:-/mnt/c/Users/17695/Downloads/linux}
 BQ_BUSYBOX=${BQ_BUSYBOX:-$BQ_PROJECT_ROOT/boot-assets/busybox}
 BQ_BOOT_INIT=${BQ_BOOT_INIT:-$BQ_PROJECT_ROOT/boot-assets/beyond1q-init/rootfs/init}
-BQ_BOOT_INIT_SHA256=4e44bd8902368d667b23f1df72cdc41eb61dd2482c7014799652c0235298c345
+BQ_BOOT_INIT_SHA256=07ac2915720a92ca108100ecf87e57da20ffdd8dce6a546775edda4d9d6d27fa
 BQ_STOCK_DTB=${BQ_STOCK_DTB:-$BQ_PROJECT_ROOT/stock/kernel_dtb_stock_mem.bin}
 BQ_BOOT_TEMPLATE=${BQ_BOOT_TEMPLATE:-$BQ_PROJECT_ROOT/boot-assets/samsung_boot_header.bin}
 BQ_OUT=${BQ_OUT:-$ROOT/out}
@@ -91,6 +96,21 @@ fi
 scripts/kconfig/merge_config.sh -m .config "$BQ_FRAG"
 make olddefconfig
 
+# External Wi-Fi modules in /data/wifi407/ko carry UTS_RELEASE in their
+# vermagic.  CONFIG_LOCALVERSION_AUTO would append the git describe suffix
+# (e.g. -00015-g<hash>-dirty), so every kernel commit or dirty build would
+# make finit_module fail with ENOEXEC ("Exec format error").  Fail closed
+# unless the release string is pinned to the stable fragment value.
+if ! grep -qx 'CONFIG_LOCALVERSION="-beyond1q-7.3.8"' .config || grep -q '^CONFIG_LOCALVERSION_AUTO=y' .config; then
+	echo "unstable kernel release config: require LOCALVERSION=-beyond1q-7.3.8 and LOCALVERSION_AUTO=n" >&2
+	exit 1
+fi
+BQ_KREL=$(make -s kernelrelease)
+if [ "$BQ_KREL" != "7.3.8-beyond1q-7.3.8" ]; then
+	echo "unexpected kernel release: $BQ_KREL (expected 7.3.8-beyond1q-7.3.8)" >&2
+	exit 1
+fi
+
 # /bq-init creates ncm.usb0 + acm.usb0 via configfs; fail closed if the
 # fragment did not actually produce the required functions.
 for opt in CONFIG_USB_CONFIGFS_NCM=y CONFIG_USB_CONFIGFS_ACM=y \
@@ -155,6 +175,39 @@ test -s "$DTB"
 
 echo "==> Image"
 make -j"$JOBS" Image
+
+echo "==> Wi-Fi modules (vermagic must match Image)"
+KREL=$BQ_KREL
+echo "kernel release: $KREL"
+make -j"$JOBS" modules_prepare
+# M= builds take the top-level Module.symvers as the built-in symbol base.
+# A stale file from an earlier tree lacks current built-in exports such as
+# rfkill_*; refresh it from the vmlinux just linked.
+cp -f "$ROOT/vmlinux.symvers" "$ROOT/Module.symvers"
+# Force regenerated modpost/mod.c so vermagic follows the pinned release.
+rm -f net/wireless/Module.symvers net/wireless/cfg80211.ko net/wireless/cfg80211.mod net/wireless/cfg80211.mod.c net/wireless/cfg80211.mod.o
+make -j"$JOBS" M=net/wireless modules
+rm -f drivers/net/wireless/broadcom/brcm80211/Module.symvers
+for d in brcmutil brcmfmac brcmfmac/wcc brcmfmac/cyw brcmfmac/bca; do
+	rm -f drivers/net/wireless/broadcom/brcm80211/$d/*.ko drivers/net/wireless/broadcom/brcm80211/$d/*.mod drivers/net/wireless/broadcom/brcm80211/$d/*.mod.c drivers/net/wireless/broadcom/brcm80211/$d/*.mod.o
+done
+make -j"$JOBS" M=drivers/net/wireless/broadcom/brcm80211 KBUILD_EXTRA_SYMBOLS="$ROOT/net/wireless/Module.symvers" modules
+mkdir -p "$BQ_OUT/ko"
+for m in \
+	net/wireless/cfg80211.ko \
+	drivers/net/wireless/broadcom/brcm80211/brcmutil/brcmutil.ko \
+	drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmfmac.ko \
+	drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/brcmfmac-wcc.ko \
+	drivers/net/wireless/broadcom/brcm80211/brcmfmac/cyw/brcmfmac-cyw.ko \
+	drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/brcmfmac-bca.ko; do
+	[ -s "$m" ] || { echo "missing module: $m" >&2; exit 1; }
+	vm=$(modinfo -F vermagic "$m")
+	case "$vm" in
+		"$KREL "*) ;;
+		*) echo "module vermagic mismatch: $m: $vm (expected $KREL ...)" >&2; exit 1 ;;
+	esac
+	cp "$m" "$BQ_OUT/ko/"
+done
 
 IMG="$ROOT/arch/arm64/boot/Image"
 test -s "$IMG"

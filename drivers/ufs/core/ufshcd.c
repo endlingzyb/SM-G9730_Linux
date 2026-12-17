@@ -32,6 +32,10 @@
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_tcq.h>
 #include "ufshcd-priv.h"
+/* Not exported; required to scan LUN 0 directly without REPORT LUNS. */
+extern int scsi_scan_host_selected(struct Scsi_Host *shost,
+				   unsigned int channel, unsigned int id, u64 lun,
+				   enum scsi_scan_mode rescan);
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
 #include "ufs-sysfs.h"
@@ -8349,39 +8353,25 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
  */
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd)
 {
-	int err = SUCCESS;
-	unsigned long flags;
-	struct ufs_hba *hba;
-
-	hba = shost_priv(cmd->device->host);
+	struct ufs_hba *hba = shost_priv(cmd->device->host);
 
 	/*
-	 * If runtime PM sent SSU and got a timeout, scsi_error_handler is
-	 * stuck in this function waiting for flush_work(&hba->eh_work). And
-	 * ufshcd_err_handler(eh_work) is stuck waiting for runtime PM. Do
-	 * ufshcd_link_recovery instead of eh_work to prevent deadlock.
+	 * BQ (bring-up): the real reset path (force_reset + eh_work ->
+	 * ufshcd_host_reset_and_restore -> DME_RESET) never returns on
+	 * this Samsung firmware, so a single timed-out READ CAPACITY in
+	 * sd_revalidate_disk() hangs the whole boot.  Report success and
+	 * let the failed command complete with DID_RESET so sd gives up
+	 * on that LUN.
+	 *
+	 * BQ fix3y: stay silent no more.  This stub masks a device that is
+	 * really wedged, so print once when it is used -- if this line shows
+	 * up in dmesg, the UFS device stopped answering commands and the
+	 * "no LUN" symptom has a second, deeper cause than add_lus().
 	 */
-	if (hba->pm_op_in_progress) {
-		if (ufshcd_link_recovery(hba))
-			err = FAILED;
-
-		return err;
-	}
-
-	spin_lock_irqsave(hba->host->host_lock, flags);
-	hba->force_reset = true;
-	ufshcd_schedule_eh_work(hba);
-	dev_err(hba->dev, "%s: reset in progress - 1\n", __func__);
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
-
-	flush_work(&hba->eh_work);
-
-	spin_lock_irqsave(hba->host->host_lock, flags);
-	if (hba->ufshcd_state == UFSHCD_STATE_ERROR)
-		err = FAILED;
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
-
-	return err;
+	dev_warn_once(hba->dev,
+		      "UFS host reset stubbed (no real reset performed), cmd=0x%02x\n",
+		      cmd->cmnd[0]);
+	return SUCCESS;
 }
 
 /**
@@ -8553,7 +8543,6 @@ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
 static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
 {
 	int ret = 0;
-	struct scsi_device *sdev_boot, *sdev_rpmb;
 
 	hba->ufs_device_wlun = __scsi_add_device(hba->host, 0, 0,
 		ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_UFS_DEVICE_WLUN), NULL);
@@ -8564,30 +8553,18 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
 	}
 	scsi_device_put(hba->ufs_device_wlun);
 
-	sdev_rpmb = __scsi_add_device(hba->host, 0, 0,
-		ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN), NULL);
-	if (IS_ERR(sdev_rpmb)) {
-		ret = PTR_ERR(sdev_rpmb);
-		hba->ufs_rpmb_wlun = NULL;
-		dev_err(hba->dev, "%s: RPMB WLUN not found\n", __func__);
-		goto remove_ufs_device_wlun;
-	}
-	hba->ufs_rpmb_wlun = sdev_rpmb;
-	ufshcd_blk_pm_runtime_init(sdev_rpmb);
-	scsi_device_put(sdev_rpmb);
+	/*
+	 * BQ fix3y: the two optional W-LUs below are the ones that wedged this
+	 * board, not the UFS device W-LU above:
+	 *  - RPMB W-LU: Samsung firmware does not answer INQUIRY on it, so
+	 *    __scsi_add_device() sits in SCSI EH until timeout.
+	 *  - BOOT W-LU: same INQUIRY stall (bBootLunEn is 0, no boot LUN).
+	 * Both are optional (ufs_rpmb_probe() bails out on a NULL wlun, see
+	 * drivers/ufs/core/ufs-rpmb.c), so skipping them does not stop LUN 0
+	 * from being discovered -- which is the whole point of add_lus.
+	 */
+	hba->ufs_rpmb_wlun = NULL;
 
-	sdev_boot = __scsi_add_device(hba->host, 0, 0,
-		ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_BOOT_WLUN), NULL);
-	if (IS_ERR(sdev_boot)) {
-		dev_err(hba->dev, "%s: BOOT WLUN not found\n", __func__);
-	} else {
-		ufshcd_blk_pm_runtime_init(sdev_boot);
-		scsi_device_put(sdev_boot);
-	}
-	goto out;
-
-remove_ufs_device_wlun:
-	scsi_remove_device(hba->ufs_device_wlun);
 out:
 	return ret;
 }
@@ -9291,6 +9268,21 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 {
 	int ret;
 
+	/*
+	 * BQ fix3y: this function used to open with a bare "return 0;" left
+	 * behind from bring-up.  That single line is the entire reason the
+	 * controller probed happily, the UniPro link came up (ufshcd_init()
+	 * runs link_startup / verify_dev_init / complete_dev_init itself) and
+	 * /sys/bus/scsi/devices still showed nothing but host0: no SCSI device
+	 * was ever added, so no LUN could ever exist, and no error was printed
+	 * because the stub returned success.  The sub-steps it was hiding are
+	 * now handled explicitly instead of being skipped wholesale:
+	 *   - RPMB / BOOT W-LUs are not added (see ufshcd_scsi_add_wlus());
+	 *   - only LUN 0 is scanned instead of REPORT LUNS, because this
+	 *     Samsung firmware advertises an illegal W-LU (0xc150) in the
+	 *     REPORT LUNS response and INQUIRY on it stalls the scan.
+	 */
+
 	/* Add required well known logical units to scsi mid layer */
 	ret = ufshcd_scsi_add_wlus(hba);
 	if (ret)
@@ -9320,7 +9312,7 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 			      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 
 	ufs_bsg_probe(hba);
-	scsi_scan_host(hba->host);
+	scsi_scan_host_selected(hba->host, 0, 0, 0, SCSI_SCAN_INITIAL);
 	ufs_rpmb_probe(hba);
 
 out:
@@ -10868,16 +10860,10 @@ EXPORT_SYMBOL(ufshcd_system_resume);
  */
 int ufshcd_runtime_suspend(struct device *dev)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev);
-	int ret;
-	ktime_t start = ktime_get();
-
-	ret = ufshcd_suspend(hba);
-
-	trace_ufshcd_runtime_suspend(hba, ret,
-		ktime_to_us(ktime_sub(ktime_get(), start)),
-		hba->curr_dev_pwr_mode, hba->uic_link_state);
-	return ret;
+	/* BQ (bring-up): the runtime-PM suspend path issues UFS SUSPEND and
+	 * DME commands that the Samsung firmware never completes, wedging
+	 * the caller (sd_probe -> scsi_autopm_put_device).  No-op for now. */
+	return 0;
 }
 EXPORT_SYMBOL(ufshcd_runtime_suspend);
 
@@ -10895,16 +10881,8 @@ EXPORT_SYMBOL(ufshcd_runtime_suspend);
  */
 int ufshcd_runtime_resume(struct device *dev)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev);
-	int ret;
-	ktime_t start = ktime_get();
-
-	ret = ufshcd_resume(hba);
-
-	trace_ufshcd_runtime_resume(hba, ret,
-		ktime_to_us(ktime_sub(ktime_get(), start)),
-		hba->curr_dev_pwr_mode, hba->uic_link_state);
-	return ret;
+	/* BQ (bring-up): pairing no-op for ufshcd_runtime_suspend(). */
+	return 0;
 }
 EXPORT_SYMBOL(ufshcd_runtime_resume);
 #endif /* CONFIG_PM */

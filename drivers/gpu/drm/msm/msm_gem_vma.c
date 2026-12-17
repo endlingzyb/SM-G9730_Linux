@@ -6,6 +6,7 @@
 
 #include "drm/drm_file.h"
 #include "drm/msm_drm.h"
+#include <linux/sizes.h>
 #include "linux/file.h"
 #include "linux/sync_file.h"
 
@@ -386,10 +387,27 @@ msm_gem_vma_new(struct drm_gpuvm *gpuvm, struct drm_gem_object *obj,
 		return ERR_PTR(-ENOMEM);
 
 	if (vm->managed) {
+		u64 align = PAGE_SIZE;
+
 		BUG_ON(offset != 0);
 		BUG_ON(!obj);  /* NULL mappings not valid for kernel managed VM */
+		/*
+		 * Adreno a6xx CCU_RESOLVE reads the UBWC destination metadata via the
+		 * 64KB-aligned block containing RB_RESOLVE_SYSTEM_BUFFER_BASE.  The
+		 * UBWC layout places the flag plane at the start of the BO and the
+		 * color plane at +0x1000, so dynamically placed BO GPUAs must be 64KB
+		 * aligned: otherwise that read targets the 64KB block below the BO
+		 * (unmapped -> CCU translation fault, or an unrelated BO -> corrupt
+		 * metadata).  Keep PAGE_SIZE alignment when the caller requests a
+		 * tight/fixed range (e.g. GMU firmware at a fixed IOVA) that leaves
+		 * no room for 64KB alignment.
+		 */
+		if (range_end >= range_start &&
+		    range_end - range_start >= obj->size + (SZ_64K - PAGE_SIZE))
+			align = SZ_64K;
+
 		ret = drm_mm_insert_node_in_range(&vm->mm, &vma->node,
-						obj->size, PAGE_SIZE, 0,
+						obj->size, align, 0,
 						range_start, range_end, 0);
 
 		if (ret)

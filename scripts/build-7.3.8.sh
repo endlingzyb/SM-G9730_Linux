@@ -1,0 +1,282 @@
+#!/bin/bash
+# Build Linux 7.3.8 for Samsung beyond1q (SM-G9730).
+#
+# The boot.img header keeps ramdisk_size = 0, so the initramfs is embedded
+# in the kernel Image.  The DTB is embedded with .incbin by bq_dtb.S; build
+# dtbs before Image so bq_dtb.o always sees the current tree.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+JOBS=${JOBS:-8}
+CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+export ARCH=arm64
+export CROSS_COMPILE
+
+BQ_PROJECT_ROOT=${BQ_PROJECT_ROOT:-/mnt/c/Users/17695/Downloads/linux}
+BQ_BUSYBOX=${BQ_BUSYBOX:-$BQ_PROJECT_ROOT/boot-assets/busybox}
+BQ_BOOT_INIT=${BQ_BOOT_INIT:-$BQ_PROJECT_ROOT/boot-assets/beyond1q-init/rootfs/init}
+BQ_BOOT_INIT_SHA256=4e44bd8902368d667b23f1df72cdc41eb61dd2482c7014799652c0235298c345
+BQ_STOCK_DTB=${BQ_STOCK_DTB:-$BQ_PROJECT_ROOT/stock/kernel_dtb_stock_mem.bin}
+BQ_BOOT_TEMPLATE=${BQ_BOOT_TEMPLATE:-$BQ_PROJECT_ROOT/boot-assets/samsung_boot_header.bin}
+BQ_OUT=${BQ_OUT:-$ROOT/out}
+BQ_WRAP=${BQ_WRAP:-$BQ_PROJECT_ROOT/stock/wrap_samsung.py}
+
+for f in "$BQ_BUSYBOX" "$BQ_BOOT_INIT" "$BQ_STOCK_DTB" "$BQ_BOOT_TEMPLATE" "$BQ_WRAP"; do
+	if [ ! -f "$f" ]; then
+		echo "missing required input: $f" >&2
+		exit 1
+	fi
+done
+if [ ! -x "$BQ_BUSYBOX" ] || [ ! -x "$BQ_BOOT_INIT" ]; then
+	echo "busybox/boot init must be executable" >&2
+	exit 1
+fi
+ACTUAL_INIT_SHA=$(sha256sum "$BQ_BOOT_INIT" | awk '{print $1}')
+if [ "$ACTUAL_INIT_SHA" != "$BQ_BOOT_INIT_SHA256" ]; then
+	echo "boot init SHA256 mismatch: $ACTUAL_INIT_SHA" >&2
+	exit 1
+fi
+
+echo "==> base config + beyond1q fragment"
+BQ_FRAG=$ROOT/arch/arm64/configs/beyond1q.config
+if [ -n "${BQ_MIN_IMAGE:-}" ]; then
+	# Diagnostic build: strip kallsyms and drop the embedded initramfs so the
+	# Image lands at the same size as the last kernel that actually ran.
+	BQ_FRAG=/tmp/bq-frag-min.config
+	cp "$ROOT/arch/arm64/configs/beyond1q.config" "$BQ_FRAG"
+	{
+		echo '# CONFIG_KALLSYMS is not set'
+		echo 'CONFIG_INITRAMFS_SOURCE=""'
+	} >> "$BQ_FRAG"
+	echo "minimal diagnostic fragment enabled: $BQ_FRAG"
+fi
+if [ -n "${BQ_NO_BAND:-}" ]; then
+	# Never append to the tracked fragment: an earlier version of this branch
+	# wrote the override straight into arch/arm64/configs/beyond1q.config and
+	# left three duplicate "is not set" lines behind, which silently disabled
+	# the splash band in every later build.
+	if [ -n "${BQ_MIN_IMAGE:-}" ]; then
+		echo '# CONFIG_ARM64_BQ_PAINT_BAND is not set' >> "$BQ_FRAG"
+	else
+		BQ_NOBAND_FRAG=/tmp/bq-frag-noband.config
+		cp "$ROOT/arch/arm64/configs/beyond1q.config" "$BQ_NOBAND_FRAG"
+		echo '# CONFIG_ARM64_BQ_PAINT_BAND is not set' >> "$BQ_NOBAND_FRAG"
+		BQ_FRAG=$BQ_NOBAND_FRAG
+	fi
+	echo "splash band disabled for this build"
+fi
+if [ -n "${BQ_NO_FBCON:-}" ]; then
+	# Escape hatch for console-storm debugging only, not the default anymore.
+	# The old comment here claimed that fbcon's stores to the splash buffer
+	# stall while holding console_lock.  The actual cause was earlier in the
+	# chain: cont_splash_region was System RAM, so simpledrm's
+	# memremap(MEMREMAP_WC) returned NULL, no DRM device was ever registered,
+	# and nothing could write the panel at all (see the region's comment in
+	# the board DTS).  With the region back to no-map, fbcon binds normally;
+	# what remains is only the cost of scrolling a 1440x3040x4 buffer
+	# (~17 MB per line), which is why final images boot VT1 instead of VT0.
+	BQ_NOFBCON_FRAG=/tmp/bq-frag-nofbcon.config
+	cp "$BQ_FRAG" "$BQ_NOFBCON_FRAG"
+	echo '# CONFIG_FRAMEBUFFER_CONSOLE is not set' >> "$BQ_NOFBCON_FRAG"
+	BQ_FRAG=$BQ_NOFBCON_FRAG
+	echo "fbcon disabled for this build"
+fi
+if [ -n "${BQ_BASE_CONFIG:-}" ]; then
+	echo "using minimal base config: $BQ_BASE_CONFIG"
+	cp "$BQ_BASE_CONFIG" .config
+else
+	make defconfig
+fi
+scripts/kconfig/merge_config.sh -m .config "$BQ_FRAG"
+make olddefconfig
+
+# /bq-init creates ncm.usb0 + acm.usb0 via configfs; fail closed if the
+# fragment did not actually produce the required functions.
+for opt in CONFIG_USB_CONFIGFS_NCM=y CONFIG_USB_CONFIGFS_ACM=y \
+	   CONFIG_USB_F_NCM=y CONFIG_USB_F_ACM=y; do
+	if ! grep -qx "$opt" .config; then
+		echo "missing required gadget option: $opt" >&2
+		exit 1
+	fi
+done
+
+# Early-boot evidence must be readable on the host.  Compressed ramoops
+# records are opaque to the host-side parser, so fail closed if the fragment
+# did not produce a plain-text pstore console.
+for opt in CONFIG_PSTORE_CONSOLE=y; do
+	if ! grep -qx "$opt" .config; then
+		echo "missing required pstore option: $opt" >&2
+		exit 1
+	fi
+done
+if grep -qx 'CONFIG_PSTORE_COMPRESS=y' .config; then
+	echo "CONFIG_PSTORE_COMPRESS must be off for host-readable ramoops" >&2
+	exit 1
+fi
+
+echo "==> initramfs"
+rm -rf "$ROOT/usr/bq-initramfs"
+mkdir -p "$ROOT/usr/bq-initramfs"/{bin,dev,proc,sys,tmp,etc}
+mkdir -p "$ROOT/usr/bq-initramfs/lib/firmware/brcm"
+cp "$BQ_PROJECT_ROOT/firmware/bcm4375B1_murata.hcd" "$ROOT/usr/bq-initramfs/lib/firmware/brcm/BCM.hcd"
+cp "$BQ_BUSYBOX" "$ROOT/usr/bq-initramfs/bin/busybox"
+# Verified beyond1q initramfs/userspace init: USB NCM/ACM gadget, ttyGS0
+# console, squashfs+overlay switch root and Debian bootstrap hooks.
+# SHA256 is pinned above.
+cp "$BQ_BOOT_INIT" "$ROOT/usr/bq-initramfs/bq-init"
+chmod 0755 "$ROOT/usr/bq-initramfs/bq-init"
+for x in sh mount umount cat echo grep dmesg ls poweroff reboot sleep; do
+	ln -sf busybox "$ROOT/usr/bq-initramfs/bin/$x"
+done
+mknod "$ROOT/usr/bq-initramfs/dev/console" c 5 1
+mknod "$ROOT/usr/bq-initramfs/dev/null" c 1 3
+mknod "$ROOT/usr/bq-initramfs/dev/zero" c 1 5
+mknod "$ROOT/usr/bq-initramfs/dev/random" c 1 8
+mknod "$ROOT/usr/bq-initramfs/dev/urandom" c 1 9
+mknod "$ROOT/usr/bq-initramfs/dev/tty" c 5 0
+mknod "$ROOT/usr/bq-initramfs/dev/kmsg" c 1 11
+# The shell-script /init never produced a single marker on this board, so use a
+# static ELF instead: no shebang, no /bin/sh indirection, and it writes
+# KERN_EMERG markers to /dev/kmsg before touching anything else.
+cp "$ROOT/usr/bq-elf-init" "$ROOT/usr/bq-initramfs/init"
+chmod 0755 "$ROOT/usr/bq-initramfs/init"
+( cd "$ROOT/usr/bq-initramfs" && find . -print0 | cpio --null -o -H newc 2>/dev/null ) > "$ROOT/usr/bq-initramfs.cpio"
+rm -rf "$ROOT/usr/bq-initramfs"
+
+echo "==> dtc (needed by bq_dtb.S .incbin)"
+DTS="$ROOT/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dts"
+DTB="$ROOT/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dtb"
+cpp -nostdinc -I "$ROOT/include" -I "$ROOT/arch/arm64/boot/dts/qcom" \
+	-I "$ROOT/arch/arm64/boot/dts" -undef -D__DTS__ \
+	-x assembler-with-cpp "$DTS" -o /tmp/bq-7.3.8.pre.dts
+dtc -I dts -O dtb -o "$DTB" /tmp/bq-7.3.8.pre.dts
+test -s "$DTB"
+
+echo "==> Image"
+make -j"$JOBS" Image
+
+IMG="$ROOT/arch/arm64/boot/Image"
+test -s "$IMG"
+test -s "$DTB"
+IMG_SIZE=$(stat -c%s "$IMG")
+DTB_SIZE=$(stat -c%s "$DTB")
+echo "Image: $IMG_SIZE bytes; DTB: $DTB_SIZE bytes"
+if [ "$IMG_SIZE" -ge $((63 * 1024 * 1024)) ]; then
+	echo "Image exceeds the 63 MiB boot.img safety margin" >&2
+	exit 1
+fi
+
+# The retail bootloader refuses to start an Image whose header image_size is
+# above 0x2800000 (40 MiB): a 43.5 MiB blob never runs, while a 39.4 MiB blob
+# does.  Keep the zip payload far below that hard ceiling.
+BQ_LK_IMAGE_LIMIT=$((0x2800000))
+if [ "$IMG_SIZE" -gt "$BQ_LK_IMAGE_LIMIT" ]; then
+	echo "Image $IMG_SIZE exceeds bootloader limit $BQ_LK_IMAGE_LIMIT (0x2800000)" >&2
+	echo "shrink the image (compressed initramfs / fewer built-ins) before flashing" >&2
+	exit 1
+fi
+
+mkdir -p "$BQ_OUT"
+cp "$IMG" "$BQ_OUT/Image-7.3.8-beyond1q"
+cp "$DTB" "$BQ_OUT/sm8150-samsung-beyond1q.dtb"
+
+if [ -f "$BQ_BOOT_TEMPLATE" ]; then
+	echo "==> Samsung UNCOMPRESSED_IMG wrap + 64 MiB boot.img (no flashing)"
+	# Keep this byte-identical to the cmdline of the last kernel that actually
+	# booted on hardware (the nopfix image): ignore_loglevel + initcall_debug
+	# make earlycon print far more than the polled GENI UART can drain before
+	# the tty layer exists.
+	# BQ: earlycon on the polled GENI UART busy-waits with no timeout and
+	# wedges printk once the log gets big enough; drop it, ramoops + fbcon
+	# are the real consoles.
+	# Sprint 4.0: panic=30 so any PID1 exit/systemd panic reboots back into
+	# initramfs (which now keeps a real boot-fail brake) instead of hanging.
+	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30"
+	BQ_KERNEL_BLOB="$BQ_OUT/kernel-blob.bin"
+	echo "==> stock/wrap_samsung.py: UNCOMPRESSED_IMG(16) | le32(Image) | Image | stock DTB(997225)"
+	python3 "$BQ_WRAP" "$IMG" "$BQ_STOCK_DTB" "$BQ_KERNEL_BLOB"
+	BQ_CMDLINE="$BQ_CMDLINE" python3 - "$BQ_BOOT_TEMPLATE" "$IMG" "$BQ_STOCK_DTB" "$BQ_KERNEL_BLOB" "$BQ_OUT/boot-7.3.8-beyond1q.img" <<'PY'
+import hashlib, os, struct, sys
+
+tpl_path, img_path, dtb_path, blob_path, out_path = sys.argv[1:6]
+tpl = open(tpl_path, 'rb').read()
+img = open(img_path, 'rb').read()
+dtb = open(dtb_path, 'rb').read()
+kernel_blob = open(blob_path, 'rb').read()
+cmdline = os.environ['BQ_CMDLINE'].encode()
+
+MAGIC = b'UNCOMPRESSED_IMG'
+DTB_TAIL = 997225
+TOTAL = 67108864
+
+# Samsung kernel segment generated by stock/wrap_samsung.py
+assert kernel_blob[:16] == MAGIC, 'kernel-blob magic mismatch'
+assert struct.unpack_from('<I', kernel_blob, 16)[0] == len(img), 'kernel-blob length mismatch'
+assert len(kernel_blob) == 20 + len(img) + DTB_TAIL, 'kernel-blob total mismatch'
+assert len(kernel_blob) < 63 * 1024 * 1024, 'kernel-blob exceeds 63 MiB'
+
+header = bytearray(tpl[:4096])
+assert header[:8] == b'ANDROID!', 'boot template magic mismatch'
+struct.pack_into('<I', header, 8, len(kernel_blob))
+struct.pack_into('<I', header, 12, 0)  # kernel_addr: load at 0x80000000 (2MiB aligned)
+struct.pack_into('<I', header, 16, 0)
+struct.pack_into('<I', header, 24, 0)
+struct.pack_into('<I', header, 1644, 1648)
+struct.pack_into('<I', header, 1648, 0)
+header[64:64 + 512] = cmdline + b'\0' * (512 - len(cmdline))
+
+# Samsung boot header v1 id at 576: SHA1(blob + le32(kernel_size) + 0 + 0)
+h = hashlib.sha1()
+h.update(kernel_blob)
+h.update(struct.pack('<I', len(kernel_blob)))
+h.update(struct.pack('<I', 0))
+h.update(struct.pack('<I', 0))
+header[576:616] = h.digest() + b'\0' * 20
+
+image = bytearray(header) + kernel_blob
+image += b'\0' * ((4096 - len(image) % 4096) % 4096)
+image += b'SEANDROIDENFORCE'
+if len(image) > TOTAL:
+    raise SystemExit('boot.img too large: %d' % len(image))
+seandroid_off = len(image) - 16
+image += b'\0' * (TOTAL - len(image))
+open(out_path, 'wb').write(image)
+
+# Post-write hard assertions (read back the actual file)
+chk = open(out_path, 'rb').read()
+assert len(chk) == TOTAL
+assert struct.unpack_from('<I', chk, 8)[0] == len(kernel_blob)
+assert chk[4096:4112] == MAGIC
+assert struct.unpack_from('<I', chk, 4112)[0] == len(img)
+assert struct.unpack_from('<I', chk, 8)[0] == 20 + len(img) + DTB_TAIL
+hh = hashlib.sha1()
+hh.update(chk[4096:4096 + len(kernel_blob)])
+hh.update(struct.pack('<I', len(kernel_blob)))
+hh.update(struct.pack('<I', 0))
+hh.update(struct.pack('<I', 0))
+assert chk[576:596] == hh.digest(), 'boot header SHA1 mismatch'
+print('kernel_size=%d' % len(kernel_blob))
+print('kernel_blob magic=%r image_len=%d dtb_len=%d' %
+      (kernel_blob[:16].decode(), len(img), len(dtb)))
+print('boot.img=%d sha1_off576=%s seandroid_off=%d cmdline_len=%d' %
+      (len(chk), hh.hexdigest(), seandroid_off, len(cmdline)))
+PY
+	# Independent shell-level assertions on the written boot.img.
+	python3 - "$BQ_KERNEL_BLOB" "$IMG" "$BQ_OUT/boot-7.3.8-beyond1q.img" <<'PY'
+import struct, sys
+blob = open(sys.argv[1], 'rb').read()
+img = open(sys.argv[2], 'rb').read()
+boot = open(sys.argv[3], 'rb').read()
+assert blob[:16] == b'UNCOMPRESSED_IMG'
+assert struct.unpack_from('<I', blob, 16)[0] == len(img)
+assert len(blob) == 20 + len(img) + 997225
+assert struct.unpack_from('<I', boot, 8)[0] == len(blob)
+assert len(boot) == 67108864
+print('WRAP_ASSERT_OK kernel_size=%d boot_size=%d' % (len(blob), len(boot)))
+PY
+else
+	echo "boot template missing, skipped boot.img: $BQ_BOOT_TEMPLATE" >&2
+fi
+
+echo "==> done"

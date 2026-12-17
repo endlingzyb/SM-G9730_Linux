@@ -140,6 +140,7 @@ struct qcom_geni_serial_port {
 	dma_addr_t tx_dma_addr;
 	dma_addr_t rx_dma_addr;
 	bool setup;
+	bool opened;
 	unsigned long poll_timeout_us;
 	unsigned long clk_rate;
 	void *rx_buf;
@@ -155,6 +156,8 @@ struct qcom_geni_serial_port {
 	bool manual_flow;
 	bool tx_kick_enabled;
 	struct irq_work tx_kick;
+	struct delayed_work tx_cts_work;
+	struct delayed_work tx_recover_work;
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
 	struct notifier_block panic_nb;
@@ -837,6 +840,22 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
 	if (kfifo_is_empty(&tport->xmit_fifo))
 		return;
 
+	/*
+	 * With CRTSCTS the GENI sequencer runs hardware flow control
+	 * (UART_CTS_MASK clear).  Starting a TX command while CTS is
+	 * deasserted (BT still booting on cold start, or transient RX FIFO
+	 * backpressure) loses the command: the sequencer goes idle without
+	 * raising TX_DMA_DONE, leaving tx_dma_addr/tx_remaining stuck.
+	 * Defer the command and poll the pin from a work item until CTS is
+	 * asserted, then start it normally.
+	 */
+	if (!port->manual_flow &&
+	    (readl(uport->membase + SE_GENI_IOS) & IO2_DATA_IN)) {
+		mod_delayed_work(system_wq, &port->tx_cts_work,
+				 msecs_to_jiffies(1));
+		return;
+	}
+
 	xmit_size = kfifo_out_linear_ptr(&tport->xmit_fifo, &tail,
 			UART_XMIT_SIZE);
 
@@ -856,6 +875,8 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
 
 	port->tx_remaining = xmit_size;
 	port->tx_dma_stale = false;
+	mod_delayed_work(system_wq, &port->tx_recover_work,
+			 msecs_to_jiffies(2));
 }
 
 static void qcom_geni_serial_start_tx_fifo(struct uart_port *uport)
@@ -889,6 +910,74 @@ static void qcom_geni_serial_resume_tx(struct uart_port *uport)
 	if (!uart_tx_stopped(uport) &&
 	    !kfifo_is_empty(&uport->state->port.xmit_fifo))
 		qcom_geni_serial_start_tx_fifo(uport);
+}
+
+static void qcom_geni_serial_tx_cts_work(struct work_struct *work)
+{
+	struct qcom_geni_serial_port *port =
+		container_of(work, struct qcom_geni_serial_port, tx_cts_work.work);
+	struct uart_port *uport = &port->uport;
+
+	if (!port->setup || !uport->state || uport->suspended)
+		return;
+
+	uart_port_lock(uport);
+	if (!uart_tx_stopped(uport) && !uport->suspended &&
+	    !port->tx_dma_addr &&
+	    !kfifo_is_empty(&uport->state->port.xmit_fifo))
+		qcom_geni_serial_start_tx_dma(uport);
+	uart_port_unlock(uport);
+}
+
+/*
+ * A TX command written to SE_GENI_M_CMD0 can be silently discarded when
+ * CTS transitions exactly at the command start (observed with the BCM4375:
+ * the sequencer stays inactive, TX_TRANS_LEN/DMA_TX_LEN keep the last length
+ * and neither M_CMD_DONE nor TX_DMA_DONE is raised).  Check a few ms after
+ * starting: if the command never became active and DMA did not complete,
+ * release the DMA mapping and retry (the retry goes through the CTS gate).
+ */
+static void qcom_geni_serial_tx_recover_work(struct work_struct *work)
+{
+	struct qcom_geni_serial_port *port =
+		container_of(work, struct qcom_geni_serial_port,
+			     tx_recover_work.work);
+	struct uart_port *uport = &port->uport;
+	u32 st, dmast;
+
+	if (!port->setup || !uport->state || uport->suspended)
+		return;
+
+	uart_port_lock(uport);
+	if (!port->tx_dma_addr || uport->suspended)
+		goto out;
+
+	st = readl(uport->membase + SE_GENI_STATUS);
+	dmast = readl(uport->membase + SE_DMA_TX_IRQ_STAT);
+	if (st & M_GENI_CMD_ACTIVE) {
+		/* Still shifting out a long frame; check again later. */
+		mod_delayed_work(system_wq, &port->tx_recover_work,
+				 msecs_to_jiffies(3));
+		goto out;
+	}
+	if (dmast & TX_DMA_DONE) {
+		/* IRQ is pending; retry shortly in case it is not handled. */
+		mod_delayed_work(system_wq, &port->tx_recover_work,
+				 msecs_to_jiffies(3));
+		goto out;
+	}
+
+	/* Command was dropped by the sequencer: undo DMA and retry. */
+	geni_se_tx_dma_unprep(&port->se, port->tx_dma_addr,
+			      port->tx_remaining);
+	port->tx_dma_addr = 0;
+	port->tx_remaining = 0;
+	port->tx_dma_stale = false;
+	if (!uart_tx_stopped(uport) &&
+	    !kfifo_is_empty(&uport->state->port.xmit_fifo))
+		qcom_geni_serial_start_tx_dma(uport);
+out:
+	uart_port_unlock(uport);
 }
 
 static void qcom_geni_serial_restart_tx(struct irq_work *work)
@@ -1323,9 +1412,13 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 {
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
+	port->opened = false;
+
 	/* Atomic console output queues tx_kick without taking the port lock. */
 	WRITE_ONCE(port->tx_kick_enabled, false);
 	irq_work_sync(&port->tx_kick);
+	cancel_delayed_work_sync(&port->tx_cts_work);
+	cancel_delayed_work_sync(&port->tx_recover_work);
 	disable_irq(uport->irq);
 
 	uart_port_lock_irq(uport);
@@ -1436,6 +1529,7 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
 
 	enable_irq(uport->irq);
 	WRITE_ONCE(port->tx_kick_enabled, true);
+	port->opened = true;
 
 	return 0;
 }
@@ -1509,7 +1603,10 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 	u32 rx_trans_cfg;
 	u32 rx_parity_cfg;
 	u32 stop_bit_len;
+	bool old_cts;
 	int ret = 0;
+
+	old_cts = old && (old->c_cflag & CRTSCTS);
 
 	/* baud rate */
 	baud = uart_get_baud_rate(uport, termios, old, 300, 8000000);
@@ -1565,9 +1662,20 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 	if (termios->c_cflag & CRTSCTS) {
 		tx_trans_cfg &= ~UART_CTS_MASK;
 		port->manual_flow = false;
+		/*
+		 * GENI performs CTS/RTS flow control in hardware when
+		 * UART_CTS_MASK is clear.  Advertise this to serial_core so it
+		 * does not mirror CTS into port->hw_stopped via software:
+		 * get_mctrl() only samples the pin, and no CTS-change callback
+		 * exists, so a transient deassertion (e.g. sampling during
+		 * serdev open before the attached BT chip is powered) would
+		 * otherwise permanently stop TX.
+		 */
+		uport->status |= UPSTAT_AUTOCTS | UPSTAT_AUTORTS;
 	} else {
 		tx_trans_cfg |= UART_CTS_MASK;
 		port->manual_flow = true;
+		uport->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
 	}
 
 	if (baud) {
@@ -1595,6 +1703,18 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 	writel(bits_per_char, uport->membase + SE_UART_TX_WORD_LEN);
 	writel(bits_per_char, uport->membase + SE_UART_RX_WORD_LEN);
 	writel(stop_bit_len, uport->membase + SE_UART_TX_STOP_BIT_LEN);
+
+	/*
+	 * fix3z72: serdev-ttyport opens the UART before applying its 8N1+CRTSCTS
+	 * termios, so the first start_rx_dma() runs while hardware flow control
+	 * is still disabled (UART_CTS_MASK set).  The RFR_OPEN parameter is then
+	 * dropped and host RTS stays deasserted, which prevents BCM4375 from
+	 * booting.  Once CRTSCTS is enabled, re-arm the RX command so GENI opens
+	 * RFR and drives RTS low.
+	 */
+	if (port->opened && !uart_console(uport) &&
+	    (termios->c_cflag & CRTSCTS) && !old_cts)
+		qcom_geni_serial_start_rx(uport);
 
 	trace_geni_serial_set_termios(uport->dev, baud, bits_per_char,
 				      tx_trans_cfg, tx_parity_cfg, rx_trans_cfg,
@@ -1982,6 +2102,9 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	port->private_data.drv = drv;
 	uport->private_data = &port->private_data;
 	init_irq_work(&port->tx_kick, qcom_geni_serial_restart_tx);
+	INIT_DELAYED_WORK(&port->tx_cts_work, qcom_geni_serial_tx_cts_work);
+	INIT_DELAYED_WORK(&port->tx_recover_work,
+			  qcom_geni_serial_tx_recover_work);
 	platform_set_drvdata(pdev, port);
 
 	irq_set_status_flags(uport->irq, IRQ_NOAUTOEN);
@@ -2045,6 +2168,8 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
 
 	WRITE_ONCE(port->tx_kick_enabled, false);
 	irq_work_sync(&port->tx_kick);
+	cancel_delayed_work_sync(&port->tx_cts_work);
+	cancel_delayed_work_sync(&port->tx_recover_work);
 	dev_pm_clear_wake_irq(&pdev->dev);
 	device_init_wakeup(&pdev->dev, false);
 	ida_free(&port_ida, uport->line);

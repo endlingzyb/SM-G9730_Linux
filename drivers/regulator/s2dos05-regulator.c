@@ -125,22 +125,46 @@ static int s2dos05_pmic_probe(struct platform_device *pdev)
 
 	s2dos05->regmap = iodev->regmap_pmic;
 	s2dos05->dev = dev;
+	struct device_node *regs_node;
+
 	if (!dev->of_node)
 		device_set_of_node_from_dev(dev, dev->parent);
+
+	/*
+	 * Each child of the "regulators" container is a real regulator
+	 * supply referenced by phandle from consumers (panel, touchscreen).
+	 * Without passing the matching DT node to regulator_register(),
+	 * consumers get -ENODEV even though the regulator itself exists.
+	 */
+	regs_node = of_get_child_by_name(dev->of_node, "regulators");
+	if (!regs_node)
+		return dev_err_probe(dev, -EINVAL, "missing regulators node\n");
 
 	config.dev = dev;
 	config.driver_data = s2dos05;
 
 	for (int i = 0; i < rdev_num; i++) {
+		struct device_node *reg_node;
 		struct regulator_dev *regulator;
 
+		reg_node = of_get_child_by_name(regs_node, regulators[i].name);
+		if (!reg_node) {
+			of_node_put(regs_node);
+			return dev_err_probe(dev, -EINVAL,
+					"missing regulator node %s\n",
+					regulators[i].name);
+		}
+		config.of_node = reg_node;
 		regulator = devm_regulator_register(&pdev->dev,
 						&regulators[i], &config);
+		of_node_put(reg_node);
 		if (IS_ERR(regulator)) {
-			return dev_err_probe(&pdev->dev, PTR_ERR(regulator),
+			of_node_put(regs_node);
+			return dev_err_probe(dev, PTR_ERR(regulator),
 					"regulator init failed for %d\n", i);
 		}
 	}
+	of_node_put(regs_node);
 
 	return 0;
 }

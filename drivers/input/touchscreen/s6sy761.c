@@ -68,7 +68,14 @@
 #define S6SY761_MASK_X			0xf0 /* byte 3 */
 #define S6SY761_MASK_Y			0x0f
 #define S6SY761_MASK_Z			0x3f /* byte 6 */
-#define S6SY761_MASK_LEFT_EVENTS	0x3f /* byte 7 */
+/*
+ * Byte 7 bits 4:0 carry the number of remaining events (at most 31).
+ * Bit 5 is NOT part of that count: on S6SY761 (beyond1q) it is set on
+ * coordinate events including the release frame.  Masking 6 bits made
+ * n_events >= 32, so s6sy761_irq_handler() returned early and dropped
+ * the event; the release was lost and the MT slot stayed active forever.
+ */
+#define S6SY761_MASK_LEFT_EVENTS	0x1f /* byte 7 */
 #define S6SY761_MASK_TOUCH_TYPE		0xc0 /* MSB in byte 6, LSB in byte 7 */
 
 /* event touch state values */

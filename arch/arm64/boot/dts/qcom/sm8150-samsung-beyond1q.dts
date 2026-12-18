@@ -115,12 +115,14 @@
 					regulator-name = "ldo4";
 				};
 
-				s2dos05_buck: buck {
+				s2dos05_buck1: buck {
 					regulator-active-discharge = <1>;
+					regulator-boot-on;
 					regulator-enable-ramp-delay = <12000>;
-					regulator-min-microvolt = <850000>;
-					regulator-max-microvolt = <2100000>;
-					regulator-name = "buck";
+					/* Vendor DT: lcd vddr fixed 1.6V (from buck1). */
+					regulator-min-microvolt = <1600000>;
+					regulator-max-microvolt = <1600000>;
+					regulator-name = "buck1";
 				};
 			};
 		};
@@ -738,12 +740,48 @@
 };
 
 /*
- * fix3z25: 禁掉 dispcc 驱动探测。它在 initcall 525 探针，时间正好落在屏停刷窗口
- * （ledtrig-cpu 之后 ~60ms）内；其 gdsc_init() 会写 DISP_CC 的 GDSC 寄存器。
- * 这一步只是 A/B 实验：屏若因它而停，下轮再谈怎么和它共存。
+ * Sprint 4.1 display: the old fix3z25 A/B experiment disabled DISPCC while
+ * mdss was absent.  Native DSI/DPU bring-up needs DISPCC (MDSS_GDSC and the
+ * byte/pixel clocks), so hand display power management back to the DRM stack.
  */
 &dispcc {
-	status = "disabled";
+	status = "okay";
+};
+
+/* Sprint 4.1: native S6E3HA9 command-mode panel on DSI0 (4 lanes, DSC). */
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+	vdda-supply = <&vreg_l3c_1p2>;
+
+	panel@0 {
+		compatible = "samsung,s6e3ha9";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 59 GPIO_ACTIVE_LOW>;
+		vdd3-supply = <&s2dos05_ldo2>;
+		vddr-supply = <&s2dos05_buck1>;
+		vci-supply = <&s2dos05_ldo3>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	vdds-supply = <&vreg_l5a_0p875>;
 };
 
 /*

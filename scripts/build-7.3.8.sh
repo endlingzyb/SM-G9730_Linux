@@ -210,6 +210,12 @@ for m in \
 done
 
 echo "==> GPU/DRM modules (vermagic must match Image)"
+# M= builds execute make inside the module directory; fixdep's relative
+# $(wildcard include/config/...) deps then point at drivers/gpu/drm/include/...,
+# so config changes that alter struct layouts (e.g. task_struct fields) do
+# not rebuild stale .o files.  Clean the DRM module outputs on every build to
+# guarantee they match the just-built vmlinux.
+make -s M=drivers/gpu/drm clean
 cp -f "$ROOT/vmlinux.symvers" "$ROOT/Module.symvers"
 BQ_EXTRA_SYMVERS="$BQ_OUT/extra-module.symvers"
 : > "$BQ_EXTRA_SYMVERS"
@@ -223,6 +229,7 @@ build_module_ko() {
 }
 for m in \
 	drivers/video/backlight/backlight.ko \
+	drivers/media/cec/core/cec.ko \
 	drivers/soc/qcom/mdt_loader.ko \
 	drivers/soc/qcom/ubwc_config.ko \
 	drivers/soc/qcom/llcc-qcom.ko \
@@ -234,6 +241,7 @@ rm -f "$ROOT/drivers/gpu/drm/Module.symvers"
 make -j"$JOBS" M=drivers/gpu/drm KBUILD_EXTRA_SYMBOLS="$BQ_EXTRA_SYMVERS" modules
 for m in \
 	drivers/video/backlight/backlight.ko \
+	drivers/media/cec/core/cec.ko \
 	drivers/soc/qcom/mdt_loader.ko \
 	drivers/soc/qcom/ubwc_config.ko \
 	drivers/soc/qcom/llcc-qcom.ko \
@@ -242,7 +250,10 @@ for m in \
 	drivers/gpu/drm/drm.ko \
 	drivers/gpu/drm/drm_exec.ko \
 	drivers/gpu/drm/drm_gpuvm.ko \
+	drivers/gpu/drm/drm_kms_helper.ko \
+	drivers/gpu/drm/display/drm_display_helper.ko \
 	drivers/gpu/drm/scheduler/gpu-sched.ko \
+	drivers/gpu/drm/panel/panel-samsung-s6e3ha9.ko \
 	drivers/gpu/drm/msm/msm.ko; do
 	[ -s "$m" ] || { echo "missing module: $m" >&2; exit 1; }
 	vm=$(modinfo -F vermagic "$m")
@@ -298,7 +309,7 @@ if [ -f "$BQ_BOOT_TEMPLATE" ]; then
 	# are the real consoles.
 	# Sprint 4.0: panic=30 so any PID1 exit/systemd panic reboots back into
 	# initramfs (which now keeps a real boot-fail brake) instead of hanging.
-	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30 msm.separate_gpu_kms=1"
+	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30"
 	BQ_KERNEL_BLOB="$BQ_OUT/kernel-blob.bin"
 	echo "==> stock/wrap_samsung.py: UNCOMPRESSED_IMG(16) | le32(Image) | Image | stock DTB(997225)"
 	python3 "$BQ_WRAP" "$IMG" "$BQ_STOCK_DTB" "$BQ_KERNEL_BLOB"

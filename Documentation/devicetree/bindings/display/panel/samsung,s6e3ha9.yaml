@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,s6e3ha9.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6E3HA9 AMOLED DSI panel
+
+description: The S6E3HA9 is a 1440x3040 AMOLED command-mode DSI panel from
+  Samsung Display, used on the Galaxy S10 (SM-G9730).
+
+maintainers:
+  - beyond1q mainline port <noreply@localhost>
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: samsung,s6e3ha9
+
+  reg:
+    maxItems: 1
+
+  vdd3-supply:
+    description: VDD3 (1.8V) regulator
+
+  vci-supply:
+    description: VCI (3.0V) regulator
+
+  vddr-supply:
+    description: VDDR (1.6V) regulator
+
+required:
+  - compatible
+  - reset-gpios
+  - vdd3-supply
+  - vci-supply
+  - vddr-supply
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,s6e3ha9";
+            reg = <0>;
+            vdd3-supply = <&s2dos05_ldo2>;
+            vddr-supply = <&s2dos05_buck1>;
+            vci-supply = <&s2dos05_ldo3>;
+            reset-gpios = <&tlmm 59 GPIO_ACTIVE_LOW>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&mdss_dsi0_out>;
+                };
+            };
+        };
+    };
+
+...

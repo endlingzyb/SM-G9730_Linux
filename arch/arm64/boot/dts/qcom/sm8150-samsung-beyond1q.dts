@@ -748,6 +748,12 @@
 	status = "okay";
 };
 
+/* Keep the bootloader's DISPLAY SMMU mapping alive until msm binds: the
+ * bootloader DPU keeps scanning 0x9c400000 for bqcon boot logs. */
+&apps_smmu {
+	qcom,preserve-boot-sids = <0x800 0x420>;
+};
+
 /* Sprint 4.1: native S6E3HA9 command-mode panel on DSI0 (4 lanes, DSC). */
 &mdss {
 	status = "okay";

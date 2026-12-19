@@ -89,16 +89,21 @@ static void drm_log_blit(struct iosys_map *dst, unsigned int dst_pitch,
 	}
 }
 
-static void drm_log_clear_line(struct drm_log_scanout *scanout, u32 line)
+static void drm_log_scroll_up(struct drm_log_scanout *scanout)
 {
 	struct drm_framebuffer *fb = scanout->buffer->fb;
-	unsigned long height = scanout->scaled_font_h;
+	unsigned int height = scanout->scaled_font_h;
+	size_t pitch = fb->pitches[0];
+	size_t move = (fb->height - height) * pitch;
 	struct iosys_map map;
-	struct drm_rect r = DRM_RECT_INIT(0, line * height, fb->width, height);
+	struct drm_rect r = DRM_RECT_INIT(0, 0, fb->width, fb->height);
 
 	if (drm_client_buffer_vmap_local(scanout->buffer, &map))
 		return;
-	iosys_map_memset(&map, r.y1 * fb->pitches[0], 0, height * fb->pitches[0]);
+	if (!map.is_iomem) {
+		memmove(map.vaddr, (char *)map.vaddr + height * pitch, move);
+		memset((char *)map.vaddr + move, 0, height * pitch);
+	}
 	drm_client_buffer_vunmap_local(scanout->buffer);
 	drm_client_buffer_flush(scanout->buffer, &r);
 }
@@ -132,8 +137,6 @@ static void drm_log_draw_line(struct drm_log_scanout *scanout, const char *s,
 	}
 
 	scanout->line++;
-	if (scanout->line >= scanout->rows)
-		scanout->line = 0;
 	drm_client_buffer_vunmap_local(scanout->buffer);
 	drm_client_buffer_flush(scanout->buffer, &r);
 }
@@ -141,12 +144,10 @@ static void drm_log_draw_line(struct drm_log_scanout *scanout, const char *s,
 static void drm_log_draw_new_line(struct drm_log_scanout *scanout,
 				  const char *s, unsigned int len, unsigned int prefix_len)
 {
-	if (scanout->line == 0) {
-		drm_log_clear_line(scanout, 0);
-		drm_log_clear_line(scanout, 1);
-		drm_log_clear_line(scanout, 2);
-	} else if (scanout->line + 2 < scanout->rows)
-		drm_log_clear_line(scanout, scanout->line + 2);
+	if (scanout->line >= scanout->rows) {
+		drm_log_scroll_up(scanout);
+		scanout->line = scanout->rows - 1;
+	}
 
 	drm_log_draw_line(scanout, s, len, prefix_len);
 }

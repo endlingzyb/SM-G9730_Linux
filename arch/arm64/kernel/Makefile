@@ -96,4 +96,7 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
-obj-$(CONFIG_ARM64_BQ_DTB_SWAP) += bq_fbcon.o
+# Sprint 4.5: boot messages now go through mainline simple-framebuffer ->
+# simpledrm -> DRM_CLIENT_LOG instead of the out-of-tree bqcon framebuffer
+# console; keep bq_fbcon.c for reference only until cleanup.
+# obj-$(CONFIG_ARM64_BQ_DTB_SWAP) += bq_fbcon.o

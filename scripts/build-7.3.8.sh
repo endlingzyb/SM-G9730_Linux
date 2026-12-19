@@ -21,7 +21,7 @@ export LOCALVERSION=
 BQ_PROJECT_ROOT=${BQ_PROJECT_ROOT:-/mnt/c/Users/17695/Downloads/linux}
 BQ_BUSYBOX=${BQ_BUSYBOX:-$BQ_PROJECT_ROOT/boot-assets/busybox}
 BQ_BOOT_INIT=${BQ_BOOT_INIT:-$BQ_PROJECT_ROOT/boot-assets/beyond1q-init/rootfs/init}
-BQ_BOOT_INIT_SHA256=07ac2915720a92ca108100ecf87e57da20ffdd8dce6a546775edda4d9d6d27fa
+BQ_BOOT_INIT_SHA256=004d4b9ce4196f934404aba3ab7a25816a86a8ecf69f23ac8e6e3d7d89f18fb1
 BQ_STOCK_DTB=${BQ_STOCK_DTB:-$BQ_PROJECT_ROOT/stock/kernel_dtb_stock_mem.bin}
 BQ_BOOT_TEMPLATE=${BQ_BOOT_TEMPLATE:-$BQ_PROJECT_ROOT/boot-assets/samsung_boot_header.bin}
 BQ_OUT=${BQ_OUT:-$ROOT/out}
@@ -246,11 +246,8 @@ for m in \
 	drivers/soc/qcom/ubwc_config.ko \
 	drivers/soc/qcom/llcc-qcom.ko \
 	drivers/soc/qcom/ocmem.ko \
-	drivers/gpu/drm/drm_panel_orientation_quirks.ko \
-	drivers/gpu/drm/drm.ko \
 	drivers/gpu/drm/drm_exec.ko \
 	drivers/gpu/drm/drm_gpuvm.ko \
-	drivers/gpu/drm/drm_kms_helper.ko \
 	drivers/gpu/drm/display/drm_display_helper.ko \
 	drivers/gpu/drm/scheduler/gpu-sched.ko \
 	drivers/gpu/drm/panel/panel-samsung-s6e3ha9.ko \
@@ -309,7 +306,19 @@ if [ -f "$BQ_BOOT_TEMPLATE" ]; then
 	# are the real consoles.
 	# Sprint 4.0: panic=30 so any PID1 exit/systemd panic reboots back into
 	# initramfs (which now keeps a real boot-fail brake) instead of hanging.
-	BQ_CMDLINE="loglevel=4 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30"
+	# Sprint 4.5: standard simple-framebuffer -> simpledrm -> DRM_CLIENT_LOG
+	# boot console; scale=2 turns the 8x16 VGA font into a 16x32 cell
+	# (90x95 cells) on the 1440x3040 panel.  drm_log.o is linked into
+	# drm_client_lib (CONFIG_DRM_CLIENT_LIB), so the live module parameter is
+	# /sys/module/drm_client_lib/parameters/scale and the cmdline prefix is
+	# drm_client_lib.scale, not drm_log.scale.  ABL prepends ignore_loglevel,
+	# so override it with the standard printk module parameter: console_loglevel=7
+	# then keeps kernel log streaming while hiding KERN_DEBUG init diagnostics.
+	if ! grep -q 'drm_client_lib.*drm_log\.o' "$ROOT/drivers/gpu/drm/clients/Makefile"; then
+		echo "drm_log.o is no longer linked into drm_client_lib; fix the drm_client_lib.scale cmdline prefix" >&2
+		exit 1
+	fi
+	BQ_CMDLINE="loglevel=7 nohz=off maxcpus=8 nokaslr arm-smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused acpi=off printk.devkmsg=on panic=30 console=drm_log drm_client_lib.scale=2 printk.ignore_loglevel=0"
 	BQ_KERNEL_BLOB="$BQ_OUT/kernel-blob.bin"
 	echo "==> stock/wrap_samsung.py: UNCOMPRESSED_IMG(16) | le32(Image) | Image | stock DTB(997225)"
 	python3 "$BQ_WRAP" "$IMG" "$BQ_STOCK_DTB" "$BQ_KERNEL_BLOB"

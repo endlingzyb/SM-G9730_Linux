@@ -286,6 +286,28 @@ struct arm_smmu_smr {
 	bool				pinned;
 };
 
+#define ARM_SMMU_MAX_BOOT_MAPS	2
+
+/* Bootloader-programmed stream mapping kept alive until Linux claims it. */
+struct arm_smmu_boot_map {
+	bool			valid;
+	u16			sid;
+	u16			mask;
+	int			smr_idx;
+	int			cbndx;
+	u32			smr;
+	u32			s2cr;
+	u32			cbar;
+	u32			cba2r;
+	u32			tcr;
+	u32			tcr2;
+	u64			ttbr0;
+	u64			ttbr1;
+	u32			mair0;
+	u32			mair1;
+	u32			sctlr;
+};
+
 struct arm_smmu_device {
 	struct device			*dev;
 
@@ -325,6 +347,8 @@ struct arm_smmu_device {
 	struct arm_smmu_smr		*smrs;
 	struct arm_smmu_s2cr		*s2crs;
 	struct mutex			stream_map_mutex;
+	struct arm_smmu_boot_map	boot_maps[ARM_SMMU_MAX_BOOT_MAPS];
+	int				num_boot_maps;
 
 	unsigned long			va_size;
 	unsigned long			ipa_size;

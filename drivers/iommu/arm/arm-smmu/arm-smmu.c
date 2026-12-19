@@ -985,6 +985,158 @@ static void arm_smmu_write_sme(struct arm_smmu_device *smmu, int idx)
 		arm_smmu_write_smr(smmu, idx);
 }
 
+static void arm_smmu_preserve_boot_maps(struct arm_smmu_device *smmu)
+{
+	struct device_node *np = smmu->dev->of_node;
+	u32 cfg[ARM_SMMU_MAX_BOOT_MAPS * 2];
+	int n, i, j;
+
+	n = of_property_count_u32_elems(np, "qcom,preserve-boot-sids");
+	if (n <= 0 || (n & 1))
+		return;
+	if (n > ARRAY_SIZE(cfg))
+		n = ARRAY_SIZE(cfg);
+	if (of_property_read_u32_array(np, "qcom,preserve-boot-sids", cfg, n))
+		return;
+
+	for (i = 0; i + 1 < n && smmu->num_boot_maps < ARM_SMMU_MAX_BOOT_MAPS; i += 2) {
+		u16 want_sid = cfg[i] & 0xffff;
+		u16 want_mask = cfg[i + 1] & 0x7fff;
+
+		for (j = 0; j < smmu->num_mapping_groups; j++) {
+			struct arm_smmu_boot_map *m;
+			u32 smr, s2cr, cb;
+			bool dup = false;
+			int k;
+
+			smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(j));
+			if (!(smr & ARM_SMMU_SMR_VALID))
+				continue;
+			if ((smr & 0xffff) != want_sid ||
+			    ((smr >> 16) & 0x7fff) != want_mask)
+				continue;
+
+			s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(j));
+			if (((s2cr >> 16) & 3) != S2CR_TYPE_TRANS)
+				continue;
+			cb = s2cr & 0xff;
+			if (cb >= smmu->num_context_banks)
+				continue;
+
+			for (k = 0; k < smmu->num_boot_maps; k++)
+				if (smmu->boot_maps[k].cbndx == cb)
+					dup = true;
+			if (dup)
+				continue;
+
+			m = &smmu->boot_maps[smmu->num_boot_maps];
+			memset(m, 0, sizeof(*m));
+			m->valid = true;
+			m->sid = want_sid;
+			m->mask = want_mask;
+			m->smr_idx = j;
+			m->cbndx = cb;
+			m->smr = smr;
+			m->s2cr = s2cr;
+			m->cbar = arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBAR(cb));
+			m->cba2r = arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBA2R(cb));
+			m->tcr2 = smmu->version > ARM_SMMU_V1 ?
+				arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_TCR2) : 0;
+			m->tcr = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_TCR);
+			m->ttbr0 = arm_smmu_cb_readq(smmu, cb, ARM_SMMU_CB_TTBR0);
+			m->ttbr1 = arm_smmu_cb_readq(smmu, cb, ARM_SMMU_CB_TTBR1);
+			m->mair0 = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_S1_MAIR0);
+			m->mair1 = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_S1_MAIR1);
+			m->sctlr = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_SCTLR);
+			smmu->num_boot_maps++;
+			dev_notice(smmu->dev,
+				   "beyond1q: snapshot boot mapping smr[%d] sid=%#x mask=%#x cb=%u cbar=%#x cba2r=%#x tcr=%#x sctlr=%#x ttbr0=%#016llx ttbr1=%#016llx\n",
+				   j, want_sid, want_mask, cb, m->cbar,
+				   m->cba2r, m->tcr, m->sctlr,
+				   (unsigned long long)m->ttbr0,
+				   (unsigned long long)m->ttbr1);
+			break;
+		}
+	}
+}
+
+static void arm_smmu_restore_boot_maps(struct arm_smmu_device *smmu)
+{
+	int k;
+
+	if (!smmu->num_boot_maps)
+		return;
+
+	for (k = 0; k < smmu->num_boot_maps; k++) {
+		struct arm_smmu_boot_map *m = &smmu->boot_maps[k];
+
+		if (!m->valid)
+			continue;
+
+		/* Rebuild the exact bootloader stage-1 context bank. */
+		if (smmu->version > ARM_SMMU_V1)
+			arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBA2R(m->cbndx),
+					   m->cba2r);
+		arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBAR(m->cbndx), m->cbar);
+		if (smmu->version > ARM_SMMU_V1)
+			arm_smmu_cb_write(smmu, m->cbndx, ARM_SMMU_CB_TCR2,
+					  m->tcr2);
+		arm_smmu_cb_write(smmu, m->cbndx, ARM_SMMU_CB_TCR, m->tcr);
+		arm_smmu_cb_writeq(smmu, m->cbndx, ARM_SMMU_CB_TTBR0, m->ttbr0);
+		arm_smmu_cb_writeq(smmu, m->cbndx, ARM_SMMU_CB_TTBR1, m->ttbr1);
+		arm_smmu_cb_write(smmu, m->cbndx, ARM_SMMU_CB_S1_MAIR0,
+				  m->mair0);
+		arm_smmu_cb_write(smmu, m->cbndx, ARM_SMMU_CB_S1_MAIR1,
+				  m->mair1);
+		arm_smmu_cb_write(smmu, m->cbndx, ARM_SMMU_CB_SCTLR, m->sctlr);
+
+		/* Restore the matching stream map and seed the software mirror so
+		 * the display master reuses this SMR instead of allocating another.
+		 */
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(m->smr_idx), m->s2cr);
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_SMR(m->smr_idx), m->smr);
+		smmu->smrs[m->smr_idx].id = m->sid;
+		smmu->smrs[m->smr_idx].mask = m->mask;
+		smmu->smrs[m->smr_idx].valid = true;
+		smmu->s2crs[m->smr_idx].type = S2CR_TYPE_TRANS;
+		smmu->s2crs[m->smr_idx].privcfg = S2CR_PRIVCFG_DEFAULT;
+		smmu->s2crs[m->smr_idx].cbndx = m->cbndx;
+		smmu->s2crs[m->smr_idx].count = 0;
+		set_bit(m->cbndx, smmu->context_map);
+
+		dev_notice(smmu->dev,
+			   "beyond1q: restored boot mapping smr[%d] sid=%#x mask=%#x -> cb%d\n",
+			   m->smr_idx, m->sid, m->mask, m->cbndx);
+	}
+
+	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLH, QCOM_DUMMY_VAL);
+	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLNSNH, QCOM_DUMMY_VAL);
+	arm_smmu_tlb_sync_global(smmu);
+}
+
+static void arm_smmu_release_boot_map(struct arm_smmu_device *smmu, int smr_idx, u32 cur_cb)
+{
+	int k;
+
+	for (k = 0; k < smmu->num_boot_maps; k++) {
+		struct arm_smmu_boot_map *m = &smmu->boot_maps[k];
+
+		if (!m->valid || m->smr_idx != smr_idx)
+			continue;
+		m->valid = false;
+		clear_bit(m->cbndx, smmu->context_map);
+		smmu->cbs[m->cbndx].cfg = NULL;
+		arm_smmu_write_context_bank(smmu, m->cbndx);
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLH, QCOM_DUMMY_VAL);
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLNSNH,
+				   QCOM_DUMMY_VAL);
+		arm_smmu_tlb_sync_global(smmu);
+		dev_notice(smmu->dev,
+			   "beyond1q: released boot-preserved cb%d as Linux claims smr[%d] with trans cb%u\n",
+			   m->cbndx, smr_idx, (unsigned int)cur_cb);
+	}
+}
+
 /*
  * The width of SMR's mask field depends on sCR0_EXIDENABLE, so this function
  * should be called after sCR0 is written.
@@ -1143,6 +1295,26 @@ static void arm_smmu_master_free_smes(struct arm_smmu_master_cfg *cfg,
 	mutex_unlock(&smmu->stream_map_mutex);
 }
 
+static bool arm_smmu_keep_boot_map(struct arm_smmu_device *smmu, int smr_idx,
+				    enum arm_smmu_s2cr_type type)
+{
+	int k;
+
+	if (type != S2CR_TYPE_BYPASS)
+		return false;
+	for (k = 0; k < smmu->num_boot_maps; k++) {
+		struct arm_smmu_boot_map *m = &smmu->boot_maps[k];
+
+		if (m->valid && m->smr_idx == smr_idx) {
+			dev_notice(smmu->dev,
+				   "beyond1q: keeping boot mapping smr[%d] cb%d across identity attach\n",
+				   smr_idx, m->cbndx);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 					  enum arm_smmu_s2cr_type type,
 					  u8 cbndx, struct iommu_fwspec *fwspec)
@@ -1155,6 +1327,10 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
 			continue;
 
+		if (arm_smmu_keep_boot_map(smmu, idx, type))
+			continue;
+
+		arm_smmu_release_boot_map(smmu, idx, cbndx);
 		s2cr[idx].type = type;
 		s2cr[idx].privcfg = S2CR_PRIVCFG_DEFAULT;
 		s2cr[idx].cbndx = cbndx;
@@ -2221,10 +2397,14 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, smmu);
 
+	/* Snapshot bootloader display stream mappings before reset wipes them. */
+	arm_smmu_preserve_boot_maps(smmu);
+
 	/* Check for RMRs and install bypass SMRs if any */
 	arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
+	arm_smmu_restore_boot_maps(smmu);
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,

@@ -20,6 +20,10 @@
 #define MI2S_BCLK_RATE		1536000
 #define TDM_BCLK_RATE		6144000
 
+#define SLIM_MAX_TX_PORTS	16
+#define SLIM_MAX_RX_PORTS	13
+#define WCD934X_DEFAULT_MCLK_RATE	9600000
+
 struct sm8250_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
 	struct snd_soc_card *card;
@@ -28,12 +32,55 @@ struct sm8250_snd_data {
 	bool usb_offload_jack_setup;
 	struct snd_soc_jack dp_jack;
 	bool jack_setup;
+	bool slim_port_setup;
 };
+
+static int sm8250_slim_snd_hw_params(struct snd_pcm_substream *substream,
+				     struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	u32 rx_ch[SLIM_MAX_RX_PORTS], tx_ch[SLIM_MAX_TX_PORTS];
+	u32 rx_ch_cnt = 0, tx_ch_cnt = 0;
+	int ret, i;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		ret = snd_soc_dai_get_channel_map(codec_dai, &tx_ch_cnt, tx_ch,
+						  &rx_ch_cnt, rx_ch);
+		if (ret == -ENOTSUPP)
+			continue;
+		if (ret) {
+			dev_err(rtd->dev, "failed to get codec channel map: %d\n", ret);
+			return ret;
+		}
+
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
+							  rx_ch_cnt, rx_ch);
+		else
+			ret = snd_soc_dai_set_channel_map(cpu_dai, tx_ch_cnt, tx_ch,
+							  0, NULL);
+		if (ret && ret != -ENOTSUPP) {
+			dev_err(rtd->dev, "failed to set cpu channel map: %d\n", ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
 
 static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	unsigned int rx_ch[SLIM_MAX_RX_PORTS] = { 144, 145, 146, 147, 148, 149,
+						  150, 151, 152, 153, 154, 155, 156 };
+	unsigned int tx_ch[SLIM_MAX_TX_PORTS] = { 128, 129, 130, 131, 132, 133,
+						  134, 135, 136, 137, 138, 139,
+						  140, 141, 142, 143 };
+	int ret, i;
 
 	switch (cpu_dai->id) {
 	case DISPLAY_PORT_RX:
@@ -41,6 +88,37 @@ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 	case USB_RX:
 		return qcom_snd_usb_offload_jack_setup(rtd, &data->usb_offload_jack,
 						       &data->usb_offload_jack_setup);
+	case SLIMBUS_0_RX ... SLIMBUS_6_TX:
+		ret = qcom_snd_wcd_jack_setup(rtd, &data->jack, &data->jack_setup);
+		if (ret)
+			return ret;
+
+		if (data->slim_port_setup)
+			return 0;
+
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			ret = snd_soc_dai_set_channel_map(codec_dai,
+							  ARRAY_SIZE(tx_ch), tx_ch,
+							  ARRAY_SIZE(rx_ch), rx_ch);
+			if (ret && ret != -ENOTSUPP)
+				return ret;
+
+			ret = snd_soc_dai_set_sysclk(codec_dai, 0,
+						     WCD934X_DEFAULT_MCLK_RATE,
+						     SNDRV_PCM_STREAM_PLAYBACK);
+			if (ret && ret != -ENOTSUPP)
+				return ret;
+
+			ret = snd_soc_component_set_jack(codec_dai->component,
+							 &data->jack, NULL);
+			if (ret && ret != -ENOTSUPP) {
+				dev_warn(rtd->dev, "failed to set WCD934x jack: %d\n", ret);
+				return ret;
+			}
+		}
+
+		data->slim_port_setup = true;
+		return 0;
 	default:
 		return qcom_snd_wcd_jack_setup(rtd, &data->jack, &data->jack_setup);
 	}
@@ -219,6 +297,8 @@ static int sm8250_be_hw_params(struct snd_pcm_substream *substream,
 				return ret;
 		}
 		break;
+	case SLIMBUS_0_RX ... SLIMBUS_6_TX:
+		return sm8250_slim_snd_hw_params(substream, params);
 	default:
 		break;
 	}

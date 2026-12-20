@@ -27,6 +27,7 @@ struct s6e3ha9 {
 	struct regulator_bulk_data *supplies;
 	struct backlight_device *bl;
 	bool prepared;
+	bool display_off;
 };
 
 static const struct regulator_bulk_data s6e3ha9_supplies[] = {
@@ -164,7 +165,35 @@ static int s6e3ha9_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = mipi_dsi_dcs_set_display_brightness(dsi, brightness);
+	if (!brightness) {
+		/*
+		 * DCS 0x51 with value 0 only sets the minimum brightness on
+		 * S6E3HA9; the panel keeps emitting light and the drm_log
+		 * console stays visible.  Explicitly send DCS display off so
+		 * backlight brightness 0 blanks the panel completely.
+		 */
+		if (!priv->display_off) {
+			ret = mipi_dsi_dcs_set_display_off(dsi);
+			if (ret) {
+				dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+				return ret;
+			}
+			priv->display_off = true;
+			dev_info(&priv->dsi->dev, "display off (brightness 0)\n");
+		}
+		ret = 0;
+	} else {
+		if (priv->display_off) {
+			ret = mipi_dsi_dcs_set_display_on(dsi);
+			if (ret) {
+				dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+				return ret;
+			}
+			priv->display_off = false;
+			dev_info(&priv->dsi->dev, "display on\n");
+		}
+		ret = mipi_dsi_dcs_set_display_brightness(dsi, brightness);
+	}
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return ret;
@@ -216,6 +245,7 @@ static int s6e3ha9_prepare(struct drm_panel *panel)
 	}
 
 	priv->prepared = true;
+	priv->display_off = true;
 	return 0;
 
 err_regulators:
@@ -234,6 +264,8 @@ static int s6e3ha9_enable(struct drm_panel *panel)
 	mipi_dsi_dcs_write_seq_multi(&ctx, 0x9f, 0x5a, 0x5a);
 	if (brightness)
 		mipi_dsi_dcs_set_display_brightness_multi(&ctx, brightness);
+	if (!ctx.accum_err)
+		priv->display_off = false;
 
 	return ctx.accum_err;
 }
@@ -245,6 +277,8 @@ static int s6e3ha9_disable(struct drm_panel *panel)
 
 	priv->prepared = false;
 	ret = s6e3ha9_off(priv);
+	if (!ret)
+		priv->display_off = true;
 	return ret;
 }
 
@@ -253,6 +287,7 @@ static int s6e3ha9_unprepare(struct drm_panel *panel)
 	struct s6e3ha9 *priv = to_s6e3ha9(panel);
 
 	priv->prepared = false;
+	priv->display_off = true;
 	gpiod_set_value_cansleep(priv->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(s6e3ha9_supplies), priv->supplies);
 

@@ -1407,8 +1407,18 @@ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
 static void ufs_qcom_set_caps(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-
-	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
+	/*
+	 * SM8150 + this board's Toshiba UFS: clock-gating hibern8 exit times
+	 * out (-110) on the UIC DME_HIBER_EXIT command.  ufshcd_ungate_work()
+	 * then enters the fatal UFS error handler, whose host reset/restore
+	 * never returns when the link is broken, wedging every rootfs I/O.
+	 * Clock gating is an optional power feature; keep the controller and
+	 * link fully clocked on this SoC instead of relying on a broken
+	 * hibern8 handshake.
+	 */
+	if (!of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
+		hba->caps |= UFSHCD_CAP_CLK_GATING |
+			     UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
 	hba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
 	hba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
 	hba->caps |= UFSHCD_CAP_WB_EN;

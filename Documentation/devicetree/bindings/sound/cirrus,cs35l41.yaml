@@ -157,6 +157,27 @@ properties:
       Subsystem ID. If this property is present, it sets the system name,
       used to identify the firmware and tuning to load.
 
+  cirrus,fixed-hw-params:
+    type: object
+    description:
+      Fixed ASP hardware-parameter overrides used when the CODEC is wired
+      to a TDM bus whose slot width differs from the PCM sample width.
+      Properties omitted here follow the runtime ALSA hw_params values.
+    properties:
+      cirrus,fixed-width:
+        description:
+          Fixed ASP word width in bits, written to SP_FORMAT ASP_WIDTH.
+        $ref: /schemas/types.yaml#/definitions/uint32
+      cirrus,fixed-wl:
+        description:
+          Fixed ASP word length in bits, written to SP_RX_WL/SP_TX_WL.
+        $ref: /schemas/types.yaml#/definitions/uint32
+      cirrus,fixed-rate:
+        description:
+          Fixed ASP sample rate in Hz.
+        $ref: /schemas/types.yaml#/definitions/uint32
+    additionalProperties: false
+
 required:
   - compatible
   - reg

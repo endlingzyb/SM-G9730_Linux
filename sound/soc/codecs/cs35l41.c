@@ -757,8 +757,9 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
-	unsigned int rate = params_rate(params);
-	u8 asp_wl;
+	unsigned int rate = cs35l41->fixed_rate ? cs35l41->fixed_rate : params_rate(params);
+	u8 asp_wl = cs35l41->fixed_wl ? cs35l41->fixed_wl : params_width(params);
+	u8 asp_width = cs35l41->fixed_width ? cs35l41->fixed_width : params_width(params);
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(cs35l41_fs_rates); i++) {
@@ -771,8 +772,6 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	asp_wl = params_width(params);
-
 	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
 			   CS35L41_GLOBAL_FS_MASK,
 			   cs35l41_fs_rates[i].fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
@@ -780,14 +779,14 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
 				   CS35L41_ASP_WIDTH_RX_MASK,
-				   asp_wl << CS35L41_ASP_WIDTH_RX_SHIFT);
+				   asp_width << CS35L41_ASP_WIDTH_RX_SHIFT);
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
 				   CS35L41_ASP_RX_WL_MASK,
 				   asp_wl << CS35L41_ASP_RX_WL_SHIFT);
 	} else {
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
 				   CS35L41_ASP_WIDTH_TX_MASK,
-				   asp_wl << CS35L41_ASP_WIDTH_TX_SHIFT);
+				   asp_width << CS35L41_ASP_WIDTH_TX_SHIFT);
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_TX_WL,
 				   CS35L41_ASP_TX_WL_MASK,
 				   asp_wl << CS35L41_ASP_TX_WL_SHIFT);
@@ -1148,6 +1147,25 @@ err_dsp:
 	return ret;
 }
 
+static void cs35l41_parse_fixed_hw_params(struct cs35l41_private *cs35l41)
+{
+	struct device_node *np = cs35l41->dev->of_node;
+	struct device_node *fixed;
+
+	if (!np)
+		return;
+	fixed = of_get_child_by_name(np, "cirrus,fixed-hw-params");
+	if (!fixed)
+		return;
+	if (of_property_read_u32(fixed, "cirrus,fixed-width", &cs35l41->fixed_width))
+		cs35l41->fixed_width = 0;
+	if (of_property_read_u32(fixed, "cirrus,fixed-wl", &cs35l41->fixed_wl))
+		cs35l41->fixed_wl = 0;
+	if (of_property_read_u32(fixed, "cirrus,fixed-rate", &cs35l41->fixed_rate))
+		cs35l41->fixed_rate = 0;
+	of_node_put(fixed);
+}
+
 static int cs35l41_get_system_name(struct cs35l41_private *cs35l41)
 {
 	struct acpi_device *adev = ACPI_COMPANION(cs35l41->dev);
@@ -1328,6 +1346,8 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 		dev_err_probe(cs35l41->dev, ret, "Set pdata failed\n");
 		goto err;
 	}
+
+	cs35l41_parse_fixed_hw_params(cs35l41);
 
 	ret = cs35l41_get_system_name(cs35l41);
 	if (ret < 0)

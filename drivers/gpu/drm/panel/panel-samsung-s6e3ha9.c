@@ -158,47 +158,43 @@ static int s6e3ha9_bl_update_status(struct backlight_device *bl)
 {
 	struct s6e3ha9 *priv = bl_get_data(bl);
 	struct mipi_dsi_device *dsi = priv->dsi;
+	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	bool turning_off = !brightness && !priv->display_off;
+	bool turning_on = brightness && priv->display_off;
 
 	if (!priv->prepared)
 		return 0;
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	if (!brightness) {
-		/*
-		 * DCS 0x51 with value 0 only sets the minimum brightness on
-		 * S6E3HA9; the panel keeps emitting light and the drm_log
-		 * console stays visible.  Explicitly send DCS display off so
-		 * backlight brightness 0 blanks the panel completely.
-		 */
-		if (!priv->display_off) {
-			ret = mipi_dsi_dcs_set_display_off(dsi);
-			if (ret) {
-				dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-				return ret;
-			}
-			priv->display_off = true;
-			dev_info(&priv->dsi->dev, "display off (brightness 0)\n");
-		}
-		ret = 0;
-	} else {
-		if (priv->display_off) {
-			ret = mipi_dsi_dcs_set_display_on(dsi);
-			if (ret) {
-				dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-				return ret;
-			}
-			priv->display_off = false;
-			dev_info(&priv->dsi->dev, "display on\n");
-		}
-		ret = mipi_dsi_dcs_set_display_brightness(dsi, brightness);
-	}
+	/*
+	 * S6E3HA9 requires its vendor level-2 key (0x9f a5 a5) around panel
+	 * state commands and expects them in LP mode.  Sending DCS 0x28 in HS
+	 * mode without the key returns success but is silently ignored by the
+	 * panel (observed: brightness=0 while drm_log kept scanning out).
+	 */
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&ctx, 0x9f, 0xa5, 0xa5);
+	if (!brightness) {
+		mipi_dsi_dcs_set_display_off_multi(&ctx);
+	} else {
+		if (turning_on)
+			mipi_dsi_dcs_set_display_on_multi(&ctx);
+		mipi_dsi_dcs_set_display_brightness_multi(&ctx, brightness);
+	}
+	mipi_dsi_dcs_write_seq_multi(&ctx, 0x9f, 0x5a, 0x5a);
 
-	return ret;
+	if (ctx.accum_err)
+		return ctx.accum_err;
+
+	if (turning_off) {
+		priv->display_off = true;
+		dev_info(&priv->dsi->dev, "display off (brightness 0, DCS 0x28 LP+unlock)\n");
+	} else if (turning_on) {
+		priv->display_off = false;
+		dev_info(&priv->dsi->dev, "display on\n");
+	}
+	return 0;
 }
-
 static int s6e3ha9_bl_get_brightness(struct backlight_device *bl)
 {
 	return backlight_get_brightness(bl);

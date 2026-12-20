@@ -12,6 +12,8 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 #include "sm8150.dtsi"
 #include "pm8150.dtsi"
 #include "pm8150l.dtsi"
@@ -192,8 +194,14 @@
 			no-map;
 		};
 
+		/*
+		 * Vendor DTBO fragment@65 (removed_regions) covers
+		 * 0x86200000..0x8bf00000; tz/rmtfs cover up to 0x89d00000,
+		 * so tz-gap runs to 0x8bf00000 (PIL regions moved out by
+		 * fragments 54/60/61 leave this range in removed_regions).
+		 */
 		tz_gap: tz-gap@89d00000 {
-			reg = <0x0 0x89d00000 0x0 0x1a00000>;
+			reg = <0x0 0x89d00000 0x0 0x2200000>;
 			no-map;
 		};
 
@@ -224,8 +232,9 @@
 			no-map;
 		};
 
+		/* dtbo_x/2.dts fragment@52: 0xa4c00000 + 0x1400000. */
 		cdsp_sec: cdsp-sec@a4c00000 {
-			reg = <0x0 0xa4c00000 0x0 0x3c00000>;
+			reg = <0x0 0xa4c00000 0x0 0x1400000>;
 			no-map;
 		};
 
@@ -287,6 +296,81 @@
 		regulator-always-on;
 		regulator-boot-on;
 	};
+};
+
+/*
+ * Sprint 4 audio: align PIL/reserved memory with the active vendor DTBO
+ * (androidboot.dtbo_idx=2, dtbo_x/2.dts fragments 51-64).  The generic
+ * sm8150.dtsi places adsp_mem at 0x8be00000/0x1a00000, but Samsung's
+ * adsp.mdt spans 0x2700000 and fragment@55 places pil_adsp_mem at
+ * 0x99300000/0x2700000; TZ rejected PAS mem setup with -EINVAL for the
+ * generic range.  The vendor layout is contiguous:
+ *   0x8c1e4000 ipa_fw 0x10000
+ *   0x8c1f4000 ipa_gsi 0xa000
+ *   0x8c1fe000 gpu 0x2000
+ *   0x8c200000 wlan 0x180000
+ *   0x8c380000 npu 0x80000
+ *   0x8c400000 slpi 0x1400000
+ *   0x8d800000 mpss 0xa000000
+ *   0x97800000 spss 0x100000
+ *   0x97900000 cdsp 0x1a00000
+ *   0x99300000 adsp 0x2700000
+ *   0x9ba00000 camera 0x500000
+ *   0x9bf00000 venus 0x500000
+ *   0x9c400000 cont_splash 0x2000000
+ *   0xa4c00000 cdsp_sec 0x1400000
+ *   0xa6000000 qseecom 0x1c00000
+ */
+&adsp_mem {
+	reg = <0x0 0x99300000 0x0 0x2700000>;
+};
+
+&cdsp_mem {
+	reg = <0x0 0x97900000 0x0 0x1a00000>;
+};
+
+&spss_mem {
+	reg = <0x0 0x97800000 0x0 0x100000>;
+};
+
+&mpss_mem {
+	reg = <0x0 0x8d800000 0x0 0xa000000>;
+};
+
+&slpi_mem {
+	reg = <0x0 0x8c400000 0x0 0x1400000>;
+};
+
+&npu_mem {
+	reg = <0x0 0x8c380000 0x0 0x80000>;
+};
+
+&wlan_mem {
+	reg = <0x0 0x8c200000 0x0 0x180000>;
+};
+
+&gpu_mem {
+	reg = <0x0 0x8c1fe000 0x0 0x2000>;
+};
+
+&ipa_gsi_mem {
+	reg = <0x0 0x8c1f4000 0x0 0xa000>;
+};
+
+&ipa_fw_mem {
+	reg = <0x0 0x8c1e4000 0x0 0x10000>;
+};
+
+&venus_mem {
+	reg = <0x0 0x9bf00000 0x0 0x500000>;
+};
+
+&camera_mem {
+	reg = <0x0 0x9ba00000 0x0 0x500000>;
+};
+
+&qseecom_mem {
+	reg = <0x0 0xa6000000 0x0 0x1c00000>;
 };
 
 /*
@@ -374,6 +458,73 @@
 		drive-strength = <2>;
 		bias-pull-down;
 	};
+
+	/* Sprint 4 audio: WCD9340 WL9340 IRQ (gpio123) and reset (gpio143). */
+	wcd_intr_default: wcd-intr-default-state {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	wcd_reset_default: wcd-reset-default-state {
+		pins = "gpio143";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-down;
+	};
+
+	/* Sprint 4 audio: dual CS35L41 shared INTB (gpio133), resets 148/104. */
+	cs35l41_int_default: cs35l41-int-default-state {
+		pins = "gpio133";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* Right amp (1-0040, bot): reset gpio148. */
+	cs35l41_r_reset_default: cs35l41-r-reset-default-state {
+		pins = "gpio148";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* Left amp (1-0041, rcv): reset gpio104. */
+	cs35l41_l_reset_default: cs35l41-l-reset-default-state {
+		pins = "gpio104";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* Sprint 4 audio: secondary TDM (AFE SEC_TDM_RX_0 -> CS35L41). */
+	sec_tdm_active: sec-tdm-active-state {
+		pins = "gpio126", "gpio127";
+		function = "sec_mi2s";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	sec_tdm_din_active: sec-tdm-din-active-state {
+		pins = "gpio128";
+		function = "sec_mi2s";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	sec_tdm_dout_active: sec-tdm-dout-active-state {
+		pins = "gpio129";
+		function = "sec_mi2s";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&q6afedai {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sec_tdm_active &sec_tdm_din_active &sec_tdm_dout_active>;
 };
 
 &qupv3_id_1 {
@@ -829,4 +980,218 @@
 	vdda-phy-supply = <&vdd_usb_hs_core>;
 	vdda-pll-supply = <&vreg_l3c_1p2>;
 	status = "okay";
+};
+
+
+/*
+ * Sprint 4 audio bring-up (step A): ADSP + APR + Slimbus + WCD9340 + CS35L41.
+ * Hardware truth comes from stock AP/DSP partition (sda17 /image/adsp.*),
+ * vendor DTBO 2.dts (fragment@79/80/82/83/84/88/106) and vendor mixer paths.
+ */
+/ {
+	audio_dummy_vreg: regulator-audio-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "audio_dummy_vreg";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+
+/ {
+	sound {
+		compatible = "qcom,sm8250-sndcard";
+		model = "Samsung Galaxy S10 (SM-G9730)";
+
+		audio-routing =
+			"RX_BIAS", "MCLK",
+			"AMIC1", "MIC BIAS1",
+			"AMIC2", "MIC BIAS2",
+			"AMIC3", "MIC BIAS3",
+			"AMIC4", "MIC BIAS4";
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+		};
+
+		mm3-dai-link {
+			link-name = "MultiMedia3";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+			};
+		};
+
+		slim-dai-link {
+			link-name = "SLIM Playback";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9340 0>;
+			};
+		};
+
+		slimcap-dai-link {
+			link-name = "SLIM Capture";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9340 1>;
+			};
+		};
+
+		tdm-dai-link {
+			link-name = "SEC TDM Playback";
+			cpu {
+				sound-dai = <&q6afedai SECONDARY_TDM_RX_0>;
+				dai-tdm-slot-num = <4>;
+				dai-tdm-slot-width = <32>;
+				dai-tdm-slot-rx-mask = <1 1 1 1>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&cs35l41_r 0>, <&cs35l41_l 0>;
+			};
+		};
+	};
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8150/adsp.mdt";
+	status = "okay";
+};
+
+&slim {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		wcd9340_ifd: ifd@0,0 {
+			compatible = "slim217,250";
+			reg = <0 0>;
+		};
+
+		wcd9340: codec@1,0 {
+			compatible = "slim217,250";
+			reg = <1 0>;
+			slim-ifc-dev = <&wcd9340_ifd>;
+
+			#sound-dai-cells = <1>;
+			interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#clock-cells = <0>;
+			clock-frequency = <9600000>;
+			clock-output-names = "mclk";
+			clock-names = "extclk";
+			clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+
+			reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&wcd_intr_default &wcd_reset_default>;
+
+			qcom,micbias1-microvolt = <1800000>;
+			qcom,micbias2-microvolt = <2700000>;
+			qcom,micbias3-microvolt = <1800000>;
+			qcom,micbias4-microvolt = <1800000>;
+			qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+			qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+			qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			wcd9340_gpio: gpio@42 {
+				compatible = "qcom,wcd9340-gpio";
+				reg = <0x42 0x2>;
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+		};
+	};
+};
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	cs35l41_r: cs35l41@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		sound-name-prefix = "SpkrRight";
+		#sound-dai-cells = <1>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <133 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 148 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&audio_dummy_vreg>;
+		VP-supply = <&audio_dummy_vreg>;
+		cirrus,subsystem-id = "cs35l40-bot";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <4100>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_int_default &cs35l41_r_reset_default>;
+		cirrus,fixed-hw-params {
+			cirrus,fixed-width = <32>;
+		};
+	};
+
+	cs35l41_l: cs35l41@41 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x41>;
+		sound-name-prefix = "SpkrLeft";
+		#sound-dai-cells = <1>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <133 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 104 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&audio_dummy_vreg>;
+		VP-supply = <&audio_dummy_vreg>;
+		cirrus,subsystem-id = "cs35l40-rcv";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <4100>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_l_reset_default>;
+		cirrus,fixed-hw-params {
+			cirrus,fixed-width = <32>;
+		};
+	};
 };

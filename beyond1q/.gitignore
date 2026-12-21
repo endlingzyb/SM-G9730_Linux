@@ -1,0 +1,2 @@
+# Kernel .gitignore ignores *.bin; these are required build inputs.
+!*.bin

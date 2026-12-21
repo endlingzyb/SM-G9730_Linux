@@ -46,7 +46,7 @@ sudo apt install -y \
 ## 克隆与构建
 
 ```bash
-git clone <你的仓库地址> linux-7.3.8
+git clone https://github.com/endlingzyb/SM-G9730_Linux.git linux-7.3.8
 cd linux-7.3.8
 ./scripts/build-7.3.8.sh
 ```

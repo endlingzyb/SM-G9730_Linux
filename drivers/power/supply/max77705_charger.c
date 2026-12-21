@@ -33,6 +33,7 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
@@ -170,13 +171,36 @@ static int max77705_check_battery(struct max77705_charger_data *chg, int *val)
 	return 0;
 }
 
+static int max77705_get_charge_behaviour(struct max77705_charger_data *chg,
+					 int *val)
+{
+	unsigned int mode;
+	int err;
+
+	err = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (err)
+		return err;
+
+	*val = (mode & MAX77705_CHG_MASK) ?
+		POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+		POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+
+	return 0;
+}
+
 static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data, chg_en, mode;
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
 	if (!chg_en) {
+		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		return 0;
+	}
+
+	regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (!(mode & MAX77705_CHG_MASK)) {
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		return 0;
 	}
@@ -201,11 +225,17 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data, chg_en, mode;
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
 	if (!chg_en) {
-		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
+	regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (!(mode & MAX77705_CHG_MASK)) {
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return 0;
 	}
 
@@ -404,6 +434,8 @@ static int max77705_chg_get_property(struct power_supply *psy,
 		return max77705_get_status(chg, &val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		return max77705_get_charge_type(chg, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return max77705_get_charge_behaviour(chg, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
 		return max77705_get_health(chg, &val->intval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
@@ -449,6 +481,26 @@ static int max77705_set_property(struct power_supply *psy,
 					   MAX77705_CURRENT_CHGIN_STEP,
 					   val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR: {
+		unsigned int mode;
+
+		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
+			err = -EINVAL;
+			break;
+		}
+		err = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+		if (err)
+			break;
+		if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
+			mode |= MAX77705_CHG_MASK;
+		else
+			mode &= ~MAX77705_CHG_MASK;
+		err = regmap_field_write(chg->rfield[MAX77705_MODE], mode);
+		if (!err)
+			power_supply_changed(chg->psy_chg);
+		break;
+	}
 	default:
 		err = -EINVAL;
 	}
@@ -460,6 +512,7 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 					  enum power_supply_property psp)
 {
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		return true;
@@ -476,6 +529,8 @@ static const struct power_supply_desc max77705_charger_psy_desc = {
 	.num_properties = ARRAY_SIZE(max77705_charger_props),
 	.get_property = max77705_chg_get_property,
 	.set_property = max77705_set_property,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 };
 
 static void max77705_chgin_isr_work(struct work_struct *work)

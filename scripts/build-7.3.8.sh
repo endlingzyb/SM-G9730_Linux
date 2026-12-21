@@ -8,7 +8,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-JOBS=${JOBS:-8}
+BQ_TMP=$(mktemp -d "${TMPDIR:-/tmp}/bq-build.XXXXXX")
+trap 'rm -rf "$BQ_TMP"' EXIT
+JOBS=${JOBS:-4}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 export ARCH=arm64
 export CROSS_COMPILE
@@ -18,7 +20,7 @@ export CROSS_COMPILE
 # determines the release string (7.3.8-beyond1q-7.3.8).
 export LOCALVERSION=
 
-BQ_PROJECT_ROOT=${BQ_PROJECT_ROOT:-/mnt/c/Users/17695/Downloads/linux}
+BQ_PROJECT_ROOT=${BQ_PROJECT_ROOT:-$ROOT/beyond1q}
 BQ_BUSYBOX=${BQ_BUSYBOX:-$BQ_PROJECT_ROOT/boot-assets/busybox}
 BQ_BOOT_INIT=${BQ_BOOT_INIT:-$BQ_PROJECT_ROOT/boot-assets/beyond1q-init/rootfs/init}
 BQ_BOOT_INIT_SHA256=d3022f612fb061a83fcd54a430d646d35577978bc858e7077aea301af7e2842e
@@ -48,7 +50,7 @@ BQ_FRAG=$ROOT/arch/arm64/configs/beyond1q.config
 if [ -n "${BQ_MIN_IMAGE:-}" ]; then
 	# Diagnostic build: strip kallsyms and drop the embedded initramfs so the
 	# Image lands at the same size as the last kernel that actually ran.
-	BQ_FRAG=/tmp/bq-frag-min.config
+	BQ_FRAG="$BQ_TMP/bq-frag-min.config"
 	cp "$ROOT/arch/arm64/configs/beyond1q.config" "$BQ_FRAG"
 	{
 		echo '# CONFIG_KALLSYMS is not set'
@@ -64,7 +66,7 @@ if [ -n "${BQ_NO_BAND:-}" ]; then
 	if [ -n "${BQ_MIN_IMAGE:-}" ]; then
 		echo '# CONFIG_ARM64_BQ_PAINT_BAND is not set' >> "$BQ_FRAG"
 	else
-		BQ_NOBAND_FRAG=/tmp/bq-frag-noband.config
+		BQ_NOBAND_FRAG="$BQ_TMP/bq-frag-noband.config"
 		cp "$ROOT/arch/arm64/configs/beyond1q.config" "$BQ_NOBAND_FRAG"
 		echo '# CONFIG_ARM64_BQ_PAINT_BAND is not set' >> "$BQ_NOBAND_FRAG"
 		BQ_FRAG=$BQ_NOBAND_FRAG
@@ -81,7 +83,7 @@ if [ -n "${BQ_NO_FBCON:-}" ]; then
 	# the board DTS).  With the region back to no-map, fbcon binds normally;
 	# what remains is only the cost of scrolling a 1440x3040x4 buffer
 	# (~17 MB per line), which is why final images boot VT1 instead of VT0.
-	BQ_NOFBCON_FRAG=/tmp/bq-frag-nofbcon.config
+	BQ_NOFBCON_FRAG="$BQ_TMP/bq-frag-nofbcon.config"
 	cp "$BQ_FRAG" "$BQ_NOFBCON_FRAG"
 	echo '# CONFIG_FRAMEBUFFER_CONSOLE is not set' >> "$BQ_NOFBCON_FRAG"
 	BQ_FRAG=$BQ_NOFBCON_FRAG
@@ -95,6 +97,9 @@ else
 fi
 scripts/kconfig/merge_config.sh -m .config "$BQ_FRAG"
 make olddefconfig
+# kernelrelease is a no-sync-config target: refresh auto.conf so the release
+# string check sees the merged fragment on a fresh clone too.
+make -s prepare
 
 # External Wi-Fi modules in /data/wifi407/ko carry UTS_RELEASE in their
 # vermagic.  CONFIG_LOCALVERSION_AUTO would append the git describe suffix
@@ -136,41 +141,50 @@ if grep -qx 'CONFIG_PSTORE_COMPRESS=y' .config; then
 fi
 
 echo "==> initramfs"
+# Generate the initramfs with the kernel's own gen_init_cpio helper.  The old
+# mknod + cpio path required root for the /dev character nodes; a fresh clone
+# must be buildable by an ordinary user.
 rm -rf "$ROOT/usr/bq-initramfs"
-mkdir -p "$ROOT/usr/bq-initramfs"/{bin,dev,proc,sys,tmp,etc}
-mkdir -p "$ROOT/usr/bq-initramfs/lib/firmware/brcm"
-cp "$BQ_PROJECT_ROOT/firmware/bcm4375B1_murata.hcd" "$ROOT/usr/bq-initramfs/lib/firmware/brcm/BCM.hcd"
-cp "$BQ_BUSYBOX" "$ROOT/usr/bq-initramfs/bin/busybox"
-# Verified beyond1q initramfs/userspace init: USB NCM/ACM gadget, ttyGS0
-# console, squashfs+overlay switch root and Debian bootstrap hooks.
-# SHA256 is pinned above.
-cp "$BQ_BOOT_INIT" "$ROOT/usr/bq-initramfs/bq-init"
-chmod 0755 "$ROOT/usr/bq-initramfs/bq-init"
+BQ_INITRAMFS_LIST="$BQ_TMP/bq-initramfs.list"
+BQ_INITRAMFS_CPIO="$ROOT/usr/bq-initramfs.cpio"
+cat > "$BQ_INITRAMFS_LIST" <<EOF
+dir /bin 0755 0 0
+dir /dev 0755 0 0
+dir /etc 0755 0 0
+dir /lib 0755 0 0
+dir /lib/firmware 0755 0 0
+dir /lib/firmware/brcm 0755 0 0
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /tmp 0755 0 0
+file /bin/busybox $BQ_BUSYBOX 0755 0 0
+file /bq-init $BQ_BOOT_INIT 0755 0 0
+file /init $ROOT/usr/bq-elf-init 0755 0 0
+file /lib/firmware/brcm/BCM.hcd $BQ_PROJECT_ROOT/firmware/bcm4375B1_murata.hcd 0644 0 0
+nod /dev/console 0644 0 0 c 5 1
+nod /dev/null 0644 0 0 c 1 3
+nod /dev/zero 0644 0 0 c 1 5
+nod /dev/random 0644 0 0 c 1 8
+nod /dev/urandom 0644 0 0 c 1 9
+nod /dev/tty 0644 0 0 c 5 0
+nod /dev/kmsg 0644 0 0 c 1 11
+EOF
 for x in sh mount umount cat echo grep dmesg ls poweroff reboot sleep; do
-	ln -sf busybox "$ROOT/usr/bq-initramfs/bin/$x"
+	echo "slink /bin/$x busybox 0777 0 0" >> "$BQ_INITRAMFS_LIST"
 done
-mknod "$ROOT/usr/bq-initramfs/dev/console" c 5 1
-mknod "$ROOT/usr/bq-initramfs/dev/null" c 1 3
-mknod "$ROOT/usr/bq-initramfs/dev/zero" c 1 5
-mknod "$ROOT/usr/bq-initramfs/dev/random" c 1 8
-mknod "$ROOT/usr/bq-initramfs/dev/urandom" c 1 9
-mknod "$ROOT/usr/bq-initramfs/dev/tty" c 5 0
-mknod "$ROOT/usr/bq-initramfs/dev/kmsg" c 1 11
-# The shell-script /init never produced a single marker on this board, so use a
-# static ELF instead: no shebang, no /bin/sh indirection, and it writes
-# KERN_EMERG markers to /dev/kmsg before touching anything else.
-cp "$ROOT/usr/bq-elf-init" "$ROOT/usr/bq-initramfs/init"
-chmod 0755 "$ROOT/usr/bq-initramfs/init"
-( cd "$ROOT/usr/bq-initramfs" && find . -print0 | cpio --null -o -H newc 2>/dev/null ) > "$ROOT/usr/bq-initramfs.cpio"
-rm -rf "$ROOT/usr/bq-initramfs"
+HOSTCC=${HOSTCC:-gcc}
+"$HOSTCC" -O2 -o "$ROOT/usr/gen_init_cpio" "$ROOT/usr/gen_init_cpio.c"
+"$ROOT/usr/gen_init_cpio" "$BQ_INITRAMFS_LIST" > "$BQ_INITRAMFS_CPIO"
+rm -f "$BQ_INITRAMFS_LIST"
+test -s "$BQ_INITRAMFS_CPIO"
 
 echo "==> dtc (needed by bq_dtb.S .incbin)"
 DTS="$ROOT/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dts"
 DTB="$ROOT/arch/arm64/boot/dts/qcom/sm8150-samsung-beyond1q.dtb"
 cpp -nostdinc -I "$ROOT/include" -I "$ROOT/arch/arm64/boot/dts/qcom" \
 	-I "$ROOT/arch/arm64/boot/dts" -undef -D__DTS__ \
-	-x assembler-with-cpp "$DTS" -o /tmp/bq-7.3.8.pre.dts
-dtc -I dts -O dtb -o "$DTB" /tmp/bq-7.3.8.pre.dts
+	-x assembler-with-cpp "$DTS" -o "$BQ_TMP/bq-7.3.8.pre.dts"
+dtc -I dts -O dtb -o "$DTB" "$BQ_TMP/bq-7.3.8.pre.dts"
 test -s "$DTB"
 
 echo "==> Image"
